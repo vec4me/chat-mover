@@ -455,7 +455,10 @@ test("targetWorktreeId auto-selects session merge mode and MCP discovers SSH hos
       assert.equal(mergeData.plan.targetRepoId, "repo-b")
 
       const sshCfg = join(dir, "ssh_config")
-      writeFileSync(sshCfg, "Host *\n  ServerAliveInterval 60\n\nHost legion-box mini-mac\n  User alice\n")
+      writeFileSync(
+         sshCfg,
+         "Host *\n  ServerAliveInterval 60\n\nHost localhost\n  User ignored\n\nHost legion-box legion-box.ts.net\n  User alice\n\nHost mini-mac\n  User alice\n"
+      )
       assert.deepEqual(listConfiguredSshHosts(sshCfg), ["legion-box", "mini-mac"])
    } finally {
       rmSync(dir, { recursive: true, force: true })

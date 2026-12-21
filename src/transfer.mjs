@@ -1032,13 +1032,22 @@ export function listConfiguredSshHosts(sshConfigPath = join(homedir(), ".ssh", "
          if (!match) continue
          for (const token of match[1].split(/\s+/)) {
             const clean = token.trim()
-            if (!clean || clean.includes("*") || clean.includes("?") || clean.startsWith("!")) {
+            if (
+               !clean ||
+               clean.includes("*") ||
+               clean.includes("?") ||
+               clean.startsWith("!") ||
+               clean === "localhost" ||
+               clean === "127.0.0.1" ||
+               clean === "::1"
+            ) {
                continue
             }
             if (!seen.has(clean)) {
                seen.add(clean)
                hosts.push(clean)
             }
+            break
          }
       }
       return hosts
@@ -1050,9 +1059,12 @@ export function listConfiguredSshHosts(sshConfigPath = join(homedir(), ".ssh", "
 export function discoverRemoteTargets(sshConfigPath) {
    const targets = []
    const seen = new Set()
+   const seenShort = new Set()
    for (const alias of listConfiguredSshHosts(sshConfigPath)) {
+      const short = alias.toLowerCase().split(".")[0]
       if (!seen.has(alias)) {
          seen.add(alias)
+         seenShort.add(short)
          targets.push(alias)
       }
    }
@@ -1062,9 +1074,10 @@ export function discoverRemoteTargets(sshConfigPath) {
       const candidate = String(peer.hostName || "").trim()
       if (!candidate) continue
       const candidateShort = candidate.toLowerCase().split(".")[0]
-      if (candidateShort === localShort) continue
-      if (!seen.has(candidate)) {
+      if (candidateShort === localShort || candidateShort === "localhost") continue
+      if (!seen.has(candidate) && !seenShort.has(candidateShort)) {
          seen.add(candidate)
+         seenShort.add(candidateShort)
          targets.push(candidate)
       }
    }

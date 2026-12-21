@@ -2,7 +2,7 @@
    "manifestVersion": 2,
    "id": "chat-mover",
    "name": "Chat Mover",
-   "version": "0.8.1",
+   "version": "0.8.2",
    "description": "Move Orca chats and folder workspaces between projects locally or across computers (portable bundles and SSH/Tailscale) with atomic SQLite migration and automatic backups.",
    "author": {
       "name": "Jeffrey Skinner",

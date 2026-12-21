@@ -644,9 +644,29 @@ export async function executeMcpToolCall(name, rawArgs, options = {}) {
       const remoteTargets = options.skipRemoteDiscovery ? [] : discoverRemoteTargets()
       const preliminary = filterScanResult(scan, args, remoteTargets, null)
       const query = typeof args.projectQuery === "string" ? args.projectQuery.trim().toLowerCase() : ""
+      let hasDirectLocalProjectOrWorkspace = false
+      if (query) {
+         for (const p of scan.projects) {
+            if (
+               String(p.displayName || "").toLowerCase().includes(query) ||
+               String(p.path || "").toLowerCase().includes(query)
+            ) {
+               hasDirectLocalProjectOrWorkspace = true
+               break
+            }
+         }
+         if (!hasDirectLocalProjectOrWorkspace) {
+            for (const w of scan.workspaces) {
+               if (String(w.displayName || "").toLowerCase().includes(query)) {
+                  hasDirectLocalProjectOrWorkspace = true
+                  break
+               }
+            }
+         }
+      }
       const shouldFetchRemote =
          args.includeRemote === true ||
-         (Boolean(query)&&preliminary.projects.length === 0&&preliminary.workspaces.length === 0&&remoteTargets.length > 0)
+         (Boolean(query)&&!hasDirectLocalProjectOrWorkspace&&remoteTargets.length > 0)
       if (!shouldFetchRemote) {
          return preliminary
       }
