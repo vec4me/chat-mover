@@ -1,25 +1,15 @@
-# Chat Mover (`local.chat-mover`)
+# Chat Mover (`chat-mover`)
 
-An Orca plugin for moving chats and folder workspaces between Orca projects safely.
+An Orca plugin for moving chats and folder workspaces between projects — locally on one computer or across separate computers (macOS, Linux, Windows).
 
-## What it updates
+## Features
 
-Moving a chat across projects in Orca requires updating both of Orca's SQLite stores atomically while Orca is not holding stale in-memory state:
-
-1. `profile-state.db` (`profiles/<profile>/profile-state.db`):
-   - `worktreeMeta`, `worktreeIdentityAliases`
-   - `workspaceSession` (`unifiedTabs`, `tabGroups`, `tabGroupLayouts`, `tabsByWorktree`, `defaultTerminalTabsAppliedByWorktreeId`, `openFilesByWorktree`, `activeTabIdByWorktree`, `closedTerminalTabTombstonesByTabId`, `terminalTopologyRevisionByRepoId`, etc.)
-   - `worktreeLineageById`, `workspaceLineageByChildKey`, `ui`
-   - Recomputes every parted domain (`profile_state_document_parts`, `profile_state_document_parts_meta`, `profile_state_documents`) SHA-256 hash and advances `profile_state_meta.revision` so Orca's startup integrity checks pass.
-2. `agent-session-domain.db`:
-   - `agent_session_records.record_json.location.workspaceId`
-   - `journal_chat_state.workspace_id`
-
-## Safety & Backups
-
-- Automatically saves a full copy of `profile-state.db` and `agent-session-domain.db` (including WAL/SHM sidecars) under `profiles/<profile>/chat-mover-backups/` before every move.
-- Runs post-write SHA-256 and revision verification inside the transaction before committing, rolling back automatically on any mismatch.
-- Includes a **Backups** tab in the panel to restore any pre-migration snapshot.
+1. **Move Local:** Move folder chat workspaces (`::workspace:<uuid>`), extract chats from a project's main workspace, or move individual chat session tabs into another Folder or Git project.
+2. **Cross-Computer Portable Bundles (`.orca-chat.tar.gz`):**
+   - **Export** any chat (all `agent-session-domain.db` tables & BLOBs, `agy-sessions/<hash>`, `chat-scratch/<hash>`, attachments, and Claude/Codex transcripts) into a `.orca-chat.tar.gz` archive.
+   - **Import** on another computer (macOS ↔ Linux ↔ Windows), automatically remapping `accountHome` paths, Antigravity CLI symlinks, `worktreeId`, and optional duplicate-copy `sessionId`s.
+3. **Direct Transfer over SSH / Tailscale:** Discover online Tailscale peers (or enter any `user@host`), inspect remote Orca projects, and stream + import + safely restart Orca on the remote machine in one click—even if Chat Mover isn't installed on the remote machine.
+4. **Safety & Backups:** Saves full pre-migration backups (`profile-state.db` + `agent-session-domain.db` + WAL/SHM) before any write, verifies all SHA-256 hashes & revision invariants prior to commit, and supports one-click restore from the **Backups** tab.
 
 ## Development & Verification
 

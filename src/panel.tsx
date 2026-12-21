@@ -30,8 +30,10 @@ import {
   Text,
   type PanelContext
 } from 'orca'
+import type { ChatBundleManifest, LocalBundleFile } from './bundle.mjs'
 import type { MovePlan, OrcaScanResult, ProjectSummary, WorkspaceSummary } from './migrator.mjs'
 import type { LastJobStatus } from './protocol'
+import type { RemoteScanResult, TailscalePeer } from './remote-ssh.mjs'
 
 const scanAtom = atom<OrcaScanResult | null>(null)
 const lastJobAtom = atom<LastJobStatus | null>(null)
@@ -39,10 +41,11 @@ const loadingAtom = atom<boolean>(true)
 const errorAtom = atom<string | null>(null)
 const busyActionAtom = atom<string | null>(null)
 
-const activeTabAtom = atom<'move' | 'backups'>('tab', 'move', { persist: 'plugin' })
+const activeTabAtom = atom<'move' | 'transfer' | 'backups'>('tab', 'move', { persist: 'plugin' })
 const searchAtom = atom<string>('search', '', { persist: 'plugin' })
 const showHiddenProjectsAtom = atom<boolean>('showHiddenProjects', false, { persist: 'plugin' })
 
+// Local move state
 const selectedWorktreeIdAtom = atom<string | null>(null)
 const selectedSessionModeAtom = atom<string>('__workspace__')
 const targetRepoIdAtom = atom<string>('')
@@ -55,6 +58,22 @@ const previewPlanAtom = atom<MovePlan | null>(null)
 const previewErrorAtom = atom<string | null>(null)
 const previewLoadingAtom = atom<boolean>(false)
 const noticeMessageAtom = atom<string | null>(null)
+
+// Cross-computer export/import/SSH state
+const exportPathAtom = atom<string>('')
+const localBundlesAtom = atom<LocalBundleFile[]>([])
+const importPathAtom = atom<string>('')
+const inspectedBundleAtom = atom<{ bundlePath: string; manifest: ChatBundleManifest } | null>(null)
+const importTargetRepoIdAtom = atom<string>('')
+const importAsCopyAtom = atom<boolean>(false)
+const confirmImportAtom = atom<boolean>(false)
+
+const tailscalePeersAtom = atom<TailscalePeer[]>([])
+const sshTargetAtom = atom<string>('sshTarget', '', { persist: 'plugin' })
+const remoteScanAtom = atom<RemoteScanResult | null>(null)
+const remoteTargetRepoIdAtom = atom<string>('')
+const sshImportAsCopyAtom = atom<boolean>(false)
+const confirmSshPushAtom = atom<boolean>(false)
 
 const visibleProjects = derived<ProjectSummary[]>(() => {
   const scan = read(scanAtom)
@@ -89,6 +108,12 @@ const selectedWorkspace = derived<WorkspaceSummary | null>(() => {
   return scan.workspaces.find((w) => w.worktreeId === wid) ?? null
 })
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 function syncDefaultsAfterScan(scan: OrcaScanResult): void {
   const showHidden = read(showHiddenProjectsAtom)
   const workspaces = scan.workspaces.filter((w) => showHidden || !w.repoHidden)
@@ -109,6 +134,9 @@ function syncDefaultsAfterScan(scan: OrcaScanResult): void {
     const other =
       visibleProj.find((p) => !chosenWs || p.id !== chosenWs.repoId) ?? visibleProj[0] ?? null
     set(targetRepoIdAtom, other ? other.id : '')
+  }
+  if (!read(importTargetRepoIdAtom) || !visibleProj.some((p) => p.id === read(importTargetRepoIdAtom))) {
+    set(importTargetRepoIdAtom, visibleProj[0]?.id ?? '')
   }
   set(targetWorktreeIdAtom, '__new__')
   set(confirmMoveAtom, false)
@@ -132,9 +160,7 @@ function buildMoveRequest() {
   }
 
   const sessionIds =
-    sessionMode === '__workspace__'
-      ? ws.sessions.map((s) => s.sessionId)
-      : [sessionMode]
+    sessionMode === '__workspace__' ? ws.sessions.map((s) => s.sessionId) : [sessionMode]
 
   return {
     mode: 'sessions' as const,
@@ -166,6 +192,26 @@ async function refreshPreview(): Promise<void> {
   }
 }
 
+async function refreshTransferLists(): Promise<void> {
+  try {
+    const [bundlesRes, peersRes] = await Promise.all([
+      plugin.request('bundle.listLocal').catch(() => ({ files: [] })),
+      plugin.request('remote.peers').catch(() => ({ peers: [] }))
+    ])
+    set(localBundlesAtom, bundlesRes.files)
+    set(tailscalePeersAtom, peersRes.peers)
+    if (!read(importPathAtom) && bundlesRes.files.length > 0) {
+      set(importPathAtom, bundlesRes.files[0].path)
+    }
+    if (!read(sshTargetAtom) && peersRes.peers.length > 0) {
+      const online = peersRes.peers.find((p) => p.online) ?? peersRes.peers[0]
+      set(sshTargetAtom, online.dnsName || online.hostName)
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 async function refreshState(): Promise<void> {
   set(loadingAtom, true)
   set(errorAtom, null)
@@ -174,7 +220,7 @@ async function refreshState(): Promise<void> {
     set(scanAtom, res.state)
     set(lastJobAtom, res.lastJob)
     syncDefaultsAfterScan(res.state)
-    await refreshPreview()
+    await Promise.all([refreshPreview(), refreshTransferLists()])
   } catch (err) {
     set(errorAtom, err instanceof Error ? err.message : String(err))
   } finally {
@@ -254,6 +300,126 @@ async function executeRestore(backupId: string): Promise<void> {
   }
 }
 
+async function exportBundle(): Promise<void> {
+  const ws = read(selectedWorkspace)
+  if (!ws) return
+  set(busyActionAtom, 'Exporting chat bundle...')
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    const out = read(exportPathAtom).trim()
+    const res = await plugin.request('bundle.export', {
+      sourceWorktreeId: ws.worktreeId,
+      ...(out ? { outputPath: out } : {})
+    })
+    set(importPathAtom, res.bundlePath)
+    set(
+      noticeMessageAtom,
+      `Exported "${ws.displayName}" (${formatBytes(res.sizeBytes)}) to ${res.bundlePath}`
+    )
+    await refreshTransferLists()
+  } catch (err) {
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function inspectImportFile(): Promise<void> {
+  const path = read(importPathAtom).trim()
+  if (!path) return
+  set(busyActionAtom, 'Inspecting bundle...')
+  set(errorAtom, null)
+  try {
+    const res = await plugin.request('bundle.inspect', { bundlePath: path })
+    set(inspectedBundleAtom, { bundlePath: res.bundlePath, manifest: res.manifest })
+    set(confirmImportAtom, false)
+  } catch (err) {
+    set(inspectedBundleAtom, null)
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function executeImportBundle(): Promise<void> {
+  const bundlePath = read(importPathAtom).trim()
+  const targetRepoId = read(importTargetRepoIdAtom)
+  if (!bundlePath || !targetRepoId) return
+  set(busyActionAtom, 'Importing chat bundle...')
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    const res = await plugin.request('bundle.import', {
+      bundlePath,
+      targetRepoId,
+      importAsCopy: read(importAsCopyAtom),
+      restartOrca: true
+    })
+    set(confirmImportAtom, false)
+    set(noticeMessageAtom, res.message)
+    if (res.mode === 'inline') {
+      await refreshState()
+    }
+  } catch (err) {
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function connectRemoteSsh(): Promise<void> {
+  const target = read(sshTargetAtom).trim()
+  if (!target) return
+  set(busyActionAtom, `Connecting to ${target}...`)
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    const remote = await plugin.request('remote.inspect', { sshTarget: target })
+    set(remoteScanAtom, remote)
+    const firstProj = remote.projects.find((p) => !p.hidden) ?? remote.projects[0]
+    set(remoteTargetRepoIdAtom, firstProj?.id ?? '')
+    set(confirmSshPushAtom, false)
+    set(
+      noticeMessageAtom,
+      `Connected to ${remote.hostname} (${remote.platform}) — ${remote.projects.length} project(s) found.`
+    )
+  } catch (err) {
+    set(remoteScanAtom, null)
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function executeSshPush(): Promise<void> {
+  const ws = read(selectedWorkspace)
+  const remote = read(remoteScanAtom)
+  const targetRepoId = read(remoteTargetRepoIdAtom)
+  if (!ws || !remote || !targetRepoId) return
+  set(busyActionAtom, `Sending "${ws.displayName}" to ${remote.hostname}...`)
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    const res = await plugin.request('remote.push', {
+      sshTarget: remote.sshTarget,
+      sourceWorktreeId: ws.worktreeId,
+      targetRepoId,
+      importAsCopy: read(sshImportAsCopyAtom),
+      restartRemoteOrca: true
+    })
+    set(confirmSshPushAtom, false)
+    set(
+      noticeMessageAtom,
+      `Transferred "${res.remoteResult.displayName}" (${formatBytes(res.bundleSizeBytes)}) to ${remote.hostname} -> "${res.remoteResult.targetRepoName}".`
+    )
+  } catch (err) {
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
 async function dismissLastJob(): Promise<void> {
   set(lastJobAtom, null)
   await plugin.request('job.dismiss')
@@ -269,6 +435,17 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void refreshState()
+}
+
+function formatLastJobText(lastJob: LastJobStatus): string {
+  if (lastJob.error) return lastJob.error
+  if (lastJob.result && 'plan' in lastJob.result) {
+    return `${lastJob.result.plan.summary} (backup: ${lastJob.result.backupId})`
+  }
+  if (lastJob.result && 'importedSessionIds' in lastJob.result) {
+    return `Imported "${lastJob.result.displayName}" -> "${lastJob.result.targetRepoName}" (backup: ${lastJob.result.backupId})`
+  }
+  return 'Operation finished.'
 }
 
 export default function Panel() {
@@ -295,9 +472,21 @@ export default function Panel() {
   const confirmMove = read(confirmMoveAtom)
   const confirmRestoreId = read(confirmRestoreIdAtom)
 
-  const targetWorkspaces = scan
-    ? scan.workspaces.filter((w) => w.repoId === targetRepoId)
-    : []
+  const localBundles = read(localBundlesAtom)
+  const importPath = read(importPathAtom)
+  const inspectedBundle = read(inspectedBundleAtom)
+  const importTargetRepoId = read(importTargetRepoIdAtom)
+  const importAsCopy = read(importAsCopyAtom)
+  const confirmImport = read(confirmImportAtom)
+
+  const tailscalePeers = read(tailscalePeersAtom)
+  const sshTarget = read(sshTargetAtom)
+  const remoteScan = read(remoteScanAtom)
+  const remoteTargetRepoId = read(remoteTargetRepoIdAtom)
+  const sshImportAsCopy = read(sshImportAsCopyAtom)
+  const confirmSshPush = read(confirmSshPushAtom)
+
+  const targetWorkspaces = scan ? scan.workspaces.filter((w) => w.repoId === targetRepoId) : []
 
   return (
     <Stack gap="md">
@@ -322,12 +511,20 @@ export default function Panel() {
 
       {lastJob ? (
         <Callout
-          tone={lastJob.status === 'error' ? 'danger' : lastJob.status === 'completed' ? 'success' : 'accent'}
+          tone={
+            lastJob.status === 'error'
+              ? 'danger'
+              : lastJob.status === 'completed'
+                ? 'success'
+                : 'accent'
+          }
           title={
             lastJob.status === 'completed'
               ? lastJob.action === 'restore'
                 ? 'Backup restored'
-                : 'Chat moved successfully'
+                : lastJob.action === 'import-bundle'
+                  ? 'Chat imported'
+                  : 'Chat moved successfully'
               : lastJob.status === 'error'
                 ? 'Migration failed'
                 : 'Migration in progress'
@@ -335,13 +532,7 @@ export default function Panel() {
           icon={lastJob.status === 'error' ? 'error' : 'check'}
         >
           <Stack gap="xs">
-            <Text size="xs">
-              {lastJob.error
-                ? lastJob.error
-                : lastJob.result && 'plan' in lastJob.result
-                  ? `${lastJob.result.plan.summary} (backup: ${lastJob.result.backupId})`
-                  : 'Operation finished.'}
-            </Text>
+            <Text size="xs">{formatLastJobText(lastJob)}</Text>
             <Row justify="end">
               <Button size="xs" variant="ghost" onPress={dismissLastJob}>
                 Dismiss
@@ -376,9 +567,14 @@ export default function Panel() {
         <Tabs
           label="Chat Mover Views"
           value={activeTab}
-          onChange={(v) => set(activeTabAtom, v === 'backups' ? 'backups' : 'move')}
+          onChange={(v) =>
+            set(
+              activeTabAtom,
+              v === 'backups' ? 'backups' : v === 'transfer' ? 'transfer' : 'move'
+            )
+          }
         >
-          <Tab value="move" label="Move Chats" icon="next">
+          <Tab value="move" label="Move Local" icon="next">
             <Stack gap="md">
               <Stack gap="xs">
                 <Input
@@ -556,7 +752,13 @@ export default function Panel() {
                   <Stack gap="sm">
                     <KeyValue
                       items={[
-                        { label: 'Mode', value: plan.effectiveMode === 'workspace' ? 'Folder workspace move' : 'Session tab move' },
+                        {
+                          label: 'Mode',
+                          value:
+                            plan.effectiveMode === 'workspace'
+                              ? 'Folder workspace move'
+                              : 'Session tab move'
+                        },
                         { label: 'Target project', value: plan.targetRepoName },
                         { label: 'Sessions', value: String(plan.sessionIds.length) }
                       ]}
@@ -598,7 +800,11 @@ export default function Panel() {
                     ) : (
                       <Callout
                         tone="warning"
-                        title={scan.orcaRunning ? 'Confirm Orca restart & migration' : 'Confirm migration'}
+                        title={
+                          scan.orcaRunning
+                            ? 'Confirm Orca restart & migration'
+                            : 'Confirm migration'
+                        }
                         icon="warning"
                       >
                         <Stack gap="xs">
@@ -633,13 +839,308 @@ export default function Panel() {
             </Stack>
           </Tab>
 
+          <Tab value="transfer" label="Cross-Computer" icon="cloud">
+            <Stack gap="md">
+              <Card
+                title="Direct Transfer via SSH / Tailscale"
+                description={
+                  currentWs
+                    ? `Selected chat: "${currentWs.displayName}"`
+                    : 'Select a source chat on the Move Local tab first'
+                }
+              >
+                <Stack gap="sm">
+                  {tailscalePeers.length > 0 ? (
+                    <Field label="Tailscale peers">
+                      <Select
+                        label="Tailscale peers"
+                        labelHidden
+                        value={sshTarget}
+                        options={tailscalePeers.map((p) => ({
+                          value: p.dnsName || p.hostName,
+                          label: `${p.hostName} (${p.os}${p.online ? ', online' : ', offline'})`
+                        }))}
+                        onChange={(v) => {
+                          set(sshTargetAtom, v)
+                          set(remoteScanAtom, null)
+                          set(confirmSshPushAtom, false)
+                        }}
+                      />
+                    </Field>
+                  ) : null}
+
+                  <Field label="SSH target (host or user@host)">
+                    <Input
+                      label="SSH target"
+                      labelHidden
+                      placeholder="e.g. jeffs-legion-5 or jeff@100.126.93.35"
+                      value={sshTarget}
+                      onChange={(v) => {
+                        set(sshTargetAtom, v)
+                        set(remoteScanAtom, null)
+                        set(confirmSshPushAtom, false)
+                      }}
+                    />
+                  </Field>
+
+                  <Button
+                    variant="outline"
+                    icon="link"
+                    disabled={Boolean(busy) || !sshTarget.trim()}
+                    onPress={connectRemoteSsh}
+                  >
+                    {busy && busy.startsWith('Connecting') ? busy : 'Connect & List Remote Projects'}
+                  </Button>
+
+                  {remoteScan ? (
+                    <Stack gap="sm">
+                      <KeyValue
+                        items={[
+                          { label: 'Host', value: `${remoteScan.hostname} (${remoteScan.platform})` },
+                          { label: 'Remote Orca', value: remoteScan.orcaRunning ? 'Running' : 'Stopped' },
+                          { label: 'Projects', value: String(remoteScan.projects.length) }
+                        ]}
+                      />
+
+                      {remoteScan.projects.length === 0 ? (
+                        <Callout tone="warning" title="No projects on remote Orca" icon="warning">
+                          <Text size="xs">Add a project on {remoteScan.hostname} first.</Text>
+                        </Callout>
+                      ) : (
+                        <Stack gap="xs">
+                          <Field label="Remote destination project">
+                            <Select
+                              label="Remote destination project"
+                              labelHidden
+                              value={remoteTargetRepoId}
+                              options={remoteScan.projects.map((p) => ({
+                                value: p.id,
+                                label: `${p.displayName} (${p.kind}${p.hidden ? ', hidden' : ''})`
+                              }))}
+                              onChange={(v) => {
+                                set(remoteTargetRepoIdAtom, v)
+                                set(confirmSshPushAtom, false)
+                              }}
+                            />
+                          </Field>
+                          <Switch
+                            label="Import as new copy (assign fresh session ID)"
+                            checked={sshImportAsCopy}
+                            onChange={(v) => set(sshImportAsCopyAtom, v)}
+                          />
+
+                          {!confirmSshPush ? (
+                            <Button
+                              tone="accent"
+                              icon="upload"
+                              disabled={Boolean(busy) || !currentWs || !remoteTargetRepoId}
+                              onPress={() => set(confirmSshPushAtom, true)}
+                            >
+                              Send Chat to {remoteScan.hostname}
+                            </Button>
+                          ) : (
+                            <Callout tone="warning" title="Confirm SSH transfer" icon="warning">
+                              <Stack gap="xs">
+                                <Text size="xs">
+                                  This will copy the chat bundle to {remoteScan.hostname}, back up its databases, import it, and restart Orca there if running.
+                                </Text>
+                                <Row gap="xs">
+                                  <Button
+                                    tone="danger"
+                                    icon="check"
+                                    disabled={Boolean(busy)}
+                                    onPress={executeSshPush}
+                                  >
+                                    {busy ? busy : 'Confirm Send'}
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    disabled={Boolean(busy)}
+                                    onPress={() => set(confirmSshPushAtom, false)}
+                                  >
+                                    Cancel
+                                  </Button>
+                                </Row>
+                              </Stack>
+                            </Callout>
+                          )}
+                        </Stack>
+                      )}
+                    </Stack>
+                  ) : null}
+                </Stack>
+              </Card>
+
+              <Card
+                title="Export Portable Bundle"
+                description="Save a .orca-chat.tar.gz file to move manually (AirDrop, Taildrop, Drive, USB)"
+              >
+                <Stack gap="sm">
+                  {currentWs ? (
+                    <Text size="xs">
+                      Source: {currentWs.displayName} ({currentWs.sessions.length} session(s))
+                    </Text>
+                  ) : (
+                    <Text size="xs" muted>
+                      Select a chat on Move Local first.
+                    </Text>
+                  )}
+                  <Field label="Output path (optional)">
+                    <Input
+                      label="Output path"
+                      labelHidden
+                      placeholder="Defaults to ~/Downloads/<chat>-<date>.orca-chat.tar.gz"
+                      value={read(exportPathAtom)}
+                      onChange={(v) => set(exportPathAtom, v)}
+                    />
+                  </Field>
+                  <Button
+                    variant="outline"
+                    icon="download"
+                    disabled={Boolean(busy) || !currentWs || currentWs.sessions.length === 0}
+                    onPress={exportBundle}
+                  >
+                    {busy && busy.startsWith('Exporting') ? busy : 'Export .orca-chat.tar.gz'}
+                  </Button>
+                </Stack>
+              </Card>
+
+              <Card
+                title="Import Bundle Into This Computer"
+                description="Load a .orca-chat.tar.gz exported from another Mac, Linux, or Windows Orca"
+              >
+                <Stack gap="sm">
+                  {localBundles.length > 0 ? (
+                    <Field label="Bundles found in Downloads / Desktop">
+                      <Select
+                        label="Found bundles"
+                        labelHidden
+                        value={importPath}
+                        options={localBundles.map((b) => ({
+                          value: b.path,
+                          label: `${b.name} (${formatBytes(b.sizeBytes)})`
+                        }))}
+                        onChange={(v) => {
+                          set(importPathAtom, v)
+                          set(inspectedBundleAtom, null)
+                          set(confirmImportAtom, false)
+                        }}
+                      />
+                    </Field>
+                  ) : null}
+
+                  <Field label="Bundle file path">
+                    <Input
+                      label="Bundle file path"
+                      labelHidden
+                      placeholder="/path/to/chat.orca-chat.tar.gz"
+                      value={importPath}
+                      onChange={(v) => {
+                        set(importPathAtom, v)
+                        set(inspectedBundleAtom, null)
+                        set(confirmImportAtom, false)
+                      }}
+                    />
+                  </Field>
+
+                  <Button
+                    variant="outline"
+                    icon="search"
+                    disabled={Boolean(busy) || !importPath.trim()}
+                    onPress={inspectImportFile}
+                  >
+                    Inspect Bundle
+                  </Button>
+
+                  {inspectedBundle ? (
+                    <Stack gap="sm">
+                      <KeyValue
+                        items={[
+                          { label: 'Chat', value: inspectedBundle.manifest.workspace.displayName },
+                          {
+                            label: 'From',
+                            value: `${inspectedBundle.manifest.sourceMachine.hostname} (${inspectedBundle.manifest.sourceMachine.platform})`
+                          },
+                          {
+                            label: 'Sessions',
+                            value: String(inspectedBundle.manifest.sessions.length)
+                          }
+                        ]}
+                      />
+
+                      <Field label="Destination project on this computer">
+                        <Select
+                          label="Destination project"
+                          labelHidden
+                          value={importTargetRepoId}
+                          options={projects.map((p) => ({
+                            value: p.id,
+                            label: `${p.displayName} (${p.kind}${p.hidden ? ', hidden' : ''})`
+                          }))}
+                          onChange={(v) => {
+                            set(importTargetRepoIdAtom, v)
+                            set(confirmImportAtom, false)
+                          }}
+                        />
+                      </Field>
+
+                      <Switch
+                        label="Import as new copy (assign fresh session ID)"
+                        checked={importAsCopy}
+                        onChange={(v) => set(importAsCopyAtom, v)}
+                      />
+
+                      {!confirmImport ? (
+                        <Button
+                          tone="accent"
+                          icon="upload"
+                          disabled={Boolean(busy) || !importTargetRepoId}
+                          onPress={() => set(confirmImportAtom, true)}
+                        >
+                          {scan.orcaRunning ? 'Import Chat & Restart Orca' : 'Import Chat Now'}
+                        </Button>
+                      ) : (
+                        <Callout tone="warning" title="Confirm bundle import" icon="warning">
+                          <Stack gap="xs">
+                            <Text size="xs">
+                              {scan.orcaRunning
+                                ? 'Orca will stop cleanly, save a backup, import the chat & its history into this computer, and reopen Orca.'
+                                : 'A backup will be saved before importing the chat into this computer.'}
+                            </Text>
+                            <Row gap="xs">
+                              <Button
+                                tone="danger"
+                                icon="check"
+                                disabled={Boolean(busy)}
+                                onPress={executeImportBundle}
+                              >
+                                {busy ? busy : 'Confirm Import'}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                disabled={Boolean(busy)}
+                                onPress={() => set(confirmImportAtom, false)}
+                              >
+                                Cancel
+                              </Button>
+                            </Row>
+                          </Stack>
+                        </Callout>
+                      )}
+                    </Stack>
+                  ) : null}
+                </Stack>
+              </Card>
+            </Stack>
+          </Tab>
+
           <Tab value="backups" label={`Backups (${scan.backups.length})`} icon="database">
             <Stack gap="sm">
               {scan.backups.length === 0 ? (
                 <EmptyState
                   icon="database"
                   title="No backups yet"
-                  description="Every move automatically saves a pre-migration copy of profile-state.db and agent-session-domain.db."
+                  description="Every move or import automatically saves a pre-migration copy of profile-state.db and agent-session-domain.db."
                 />
               ) : (
                 scan.backups.map((b) => (

@@ -1,19 +1,29 @@
 import type {
+  ChatBundleManifest,
+  ExportBundleResult,
+  ImportBundleResult,
+  LocalBundleFile
+} from './bundle.mjs'
+import type {
   MoveExecutionResult,
   MovePlan,
   MoveRequest,
   OrcaScanResult
 } from './migrator.mjs'
+import type { RemoteScanResult, SshPushResult, TailscalePeer } from './remote-ssh.mjs'
 
 export type LastJobStatus = {
   jobId: string
-  action: 'move' | 'restore'
+  action: 'move' | 'restore' | 'import-bundle'
   status: 'running' | 'completed' | 'error'
   step: string
   startedAt: number
   updatedAt?: number
   finishedAt?: number
-  result?: MoveExecutionResult | { ok: true; backupId: string; restoredAt: number }
+  result?:
+    | MoveExecutionResult
+    | ImportBundleResult
+    | { ok: true; backupId: string; restoredAt: number }
   error?: string
 }
 
@@ -22,7 +32,10 @@ export type MoveTriggerResult = {
   jobId: string
   status: string
   message: string
-  result?: MoveExecutionResult | { ok: true; backupId: string; restoredAt: number }
+  result?:
+    | MoveExecutionResult
+    | ImportBundleResult
+    | { ok: true; backupId: string; restoredAt: number }
 }
 
 declare module 'orca' {
@@ -52,6 +65,55 @@ declare module 'orca' {
     /** Dismiss the last completed/errored job banner. */
     'job.dismiss': {
       output: { ok: true }
+    }
+    /** Export a chat workspace or session(s) as a portable `.orca-chat.tar.gz` bundle. */
+    'bundle.export': {
+      input: { sourceWorktreeId: string; sessionIds?: string[]; outputPath?: string }
+      output: ExportBundleResult
+    }
+    /** List `.orca-chat.tar.gz` bundles in Downloads and Desktop. */
+    'bundle.listLocal': {
+      output: { files: LocalBundleFile[] }
+    }
+    /** Inspect a `.orca-chat.tar.gz` bundle manifest without modifying Orca. */
+    'bundle.inspect': {
+      input: { bundlePath: string }
+      output: { ok: true; bundlePath: string; manifest: ChatBundleManifest }
+    }
+    /** Import a `.orca-chat.tar.gz` bundle into a project on this computer. */
+    'bundle.import': {
+      input: {
+        bundlePath: string
+        targetRepoId: string
+        targetWorktreeId?: string
+        newDisplayName?: string
+        importAsCopy?: boolean
+        restartOrca?: boolean
+      }
+      output: MoveTriggerResult
+    }
+    /** List Tailscale peers available as quick SSH targets. */
+    'remote.peers': {
+      output: { peers: TailscalePeer[] }
+    }
+    /** Inspect a remote computer's Orca projects over SSH. */
+    'remote.inspect': {
+      input: { sshTarget: string }
+      output: RemoteScanResult
+    }
+    /** Export a local chat and push/import it directly onto a remote computer over SSH. */
+    'remote.push': {
+      input: {
+        sshTarget: string
+        sourceWorktreeId: string
+        sessionIds?: string[]
+        targetRepoId: string
+        targetWorktreeId?: string
+        newDisplayName?: string
+        importAsCopy?: boolean
+        restartRemoteOrca?: boolean
+      }
+      output: SshPushResult
     }
   }
 

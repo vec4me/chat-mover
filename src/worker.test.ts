@@ -1,16 +1,27 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  agySessionDirHash,
+  exportChatBundle,
+  importChatBundle,
+  inspectChatBundle
+} from './bundle.mjs'
+import { runJob } from './detached-runner.mjs'
 import {
   applyMovePlan,
   previewMove,
   restoreBackup,
   scanOrcaState
 } from './migrator.mjs'
-import { readDomain, setProfileRevision, verifyProfileStateDb, writeDomain } from './profile-parts.mjs'
-import { runJob } from './detached-runner.mjs'
+import {
+  readDomain,
+  setProfileRevision,
+  verifyProfileStateDb,
+  writeDomain
+} from './profile-parts.mjs'
 import { registerHandlers } from './worker'
 
 function createSyntheticOrcaEnv(options?: { liveOrca?: boolean }) {
@@ -209,9 +220,15 @@ function createSyntheticOrcaEnv(options?: { liveOrca?: boolean }) {
           json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')) END
       ) VIRTUAL
     );
+    CREATE TABLE agent_session_tabs (
+      tab_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      position INTEGER NOT NULL
+    );
     CREATE TABLE journal_chat_state (
       session_id TEXT PRIMARY KEY,
       workspace_id TEXT NOT NULL,
+      epoch TEXT,
       last_activity_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE journal_items (
@@ -219,6 +236,8 @@ function createSyntheticOrcaEnv(options?: { liveOrca?: boolean }) {
       epoch TEXT NOT NULL,
       item_id TEXT NOT NULL,
       hidden INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT,
+      output_blob BLOB,
       PRIMARY KEY (session_id, epoch, item_id)
     );
   `)
@@ -433,5 +452,104 @@ test('detached runner executes job file and writes completion status', async () 
     )
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('exports and imports portable chat bundle across separate Orca environments', () => {
+  const source = createSyntheticOrcaEnv({ liveOrca: false })
+  const dest = createSyntheticOrcaEnv({ liveOrca: false })
+  const bundleDir = mkdtempSync(join(tmpdir(), 'chat-mover-bundle-'))
+  try {
+    // Seed a journal_item with a binary BLOB + agy-sessions + chat-scratch on source
+    const srcSessionDb = new DatabaseSync(join(source.dir, 'agent-session-domain.db'))
+    srcSessionDb
+      .prepare(
+        `INSERT INTO journal_items (session_id, epoch, item_id, hidden, payload_json, output_blob)
+         VALUES (?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        'sess-sub',
+        'epoch-1',
+        'item-1',
+        JSON.stringify({ kind: 'assistant', text: 'Hello from MacBook' }),
+        new Uint8Array([1, 2, 3, 4])
+      )
+    srcSessionDb
+      .prepare(`INSERT INTO agent_session_tabs (tab_id, session_id, position) VALUES (?, ?, 0)`)
+      .run('structured-agent-session-sess-sub', 'sess-sub')
+    srcSessionDb.close()
+
+    const oldHash = agySessionDirHash('sess-sub')
+    const srcAgy = join(source.dir, 'agy-sessions', oldHash, 'brain')
+    mkdirSync(srcAgy, { recursive: true })
+    writeFileSync(join(srcAgy, 'notes.md'), '# Portable memory')
+    const srcScratch = join(source.dir, 'chat-scratch', oldHash)
+    mkdirSync(srcScratch, { recursive: true })
+    writeFileSync(join(srcScratch, 'scratch.txt'), 'temp data')
+
+    const bundlePath = join(bundleDir, 'dietary.orca-chat.tar.gz')
+    const exp = exportChatBundle(source.dir, {
+      sourceWorktreeId: source.wtSubA,
+      outputPath: bundlePath
+    })
+    assert.equal(exp.ok, true)
+    assert.equal(existsSync(bundlePath), true)
+
+    const inspected = inspectChatBundle(bundlePath)
+    assert.equal(inspected.manifest.workspace.displayName, 'Dietary Log')
+    assert.equal(inspected.manifest.sessions[0].itemCount, 1)
+
+    // Destination already has 'sess-sub' in synthetic fixture, so test duplicate guard first
+    assert.throws(
+      () =>
+        importChatBundle(dest.dir, {
+          bundlePath,
+          targetRepoId: 'repo-b',
+          importAsCopy: false
+        }),
+      /already exists/
+    )
+
+    // Import as copy into repo-b on destination machine
+    const imp = importChatBundle(dest.dir, {
+      bundlePath,
+      targetRepoId: 'repo-b',
+      importAsCopy: true
+    })
+    assert.equal(imp.ok, true)
+    assert.equal(imp.importedSessionIds.length, 1)
+    const newSid = imp.importedSessionIds[0]
+    assert.notEqual(newSid, 'sess-sub')
+
+    const destScan = scanOrcaState(dest.dir)
+    const importedWs = destScan.workspaces.find((w) => w.worktreeId === imp.targetWorktreeId)
+    assert.ok(importedWs)
+    assert.equal(importedWs.repoId, 'repo-b')
+    assert.equal(importedWs.sessions[0].itemCount, 1)
+
+    // Verify BLOB round-tripped cleanly
+    const dstSessionDb = new DatabaseSync(join(dest.dir, 'agent-session-domain.db'), {
+      readOnly: true
+    })
+    const itemRow = dstSessionDb
+      .prepare(`SELECT output_blob FROM journal_items WHERE session_id = ?`)
+      .get(newSid) as { output_blob: Uint8Array }
+    assert.deepEqual(Array.from(itemRow.output_blob), [1, 2, 3, 4])
+    dstSessionDb.close()
+
+    // Verify agy-sessions & chat-scratch files were copied under new hash
+    const newHash = agySessionDirHash(newSid)
+    assert.equal(
+      readFileSync(join(dest.dir, 'agy-sessions', newHash, 'brain', 'notes.md'), 'utf8'),
+      '# Portable memory'
+    )
+    assert.equal(
+      readFileSync(join(dest.dir, 'chat-scratch', newHash, 'scratch.txt'), 'utf8'),
+      'temp data'
+    )
+  } finally {
+    rmSync(source.dir, { recursive: true, force: true })
+    rmSync(dest.dir, { recursive: true, force: true })
+    rmSync(bundleDir, { recursive: true, force: true })
   }
 })

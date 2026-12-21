@@ -1,8 +1,8 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { importChatBundle } from './bundle.mjs'
 import {
   applyMovePlan,
   defaultOrcaDataDir,
@@ -66,22 +66,54 @@ function isLiveDefaultDataDir(dataDir) {
   return a === b
 }
 
+function detectLinuxUserOrcaService() {
+  if (process.platform !== 'linux') return null
+  try {
+    const out = execFileSync(
+      'systemctl',
+      ['--user', 'list-units', '--type=service', '--state=running', '--no-legend', '--plain'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    )
+    for (const line of out.split('\n')) {
+      const unit = line.trim().split(/\s+/)[0]
+      if (unit && unit.toLowerCase().includes('orca')) return unit
+    }
+  } catch {
+    // ignore
+  }
+  return null
+}
+
 async function stopOrcaCleanly(paths, options = {}) {
   const label = 'com.stablyai.orca.serve'
   const plistPath = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`)
   if (options.skipProcessControl || !isLiveDefaultDataDir(paths.dataDir)) {
-    return { hadLaunchAgent: false, plistPath }
+    return { hadLaunchAgent: false, plistPath, linuxService: null }
   }
 
   const hadLaunchAgent = isLaunchAgentLoaded(label)
+  const linuxService = detectLinuxUserOrcaService()
 
   if (hadLaunchAgent) {
     bootoutLaunchAgent(label, plistPath)
+  }
+  if (linuxService) {
+    spawnSync('systemctl', ['--user', 'stop', linuxService], { stdio: 'ignore' })
   }
 
   let running = detectRunningOrca(paths)
   if (running.running && process.platform === 'darwin') {
     spawnSync('osascript', ['-e', 'tell application "Orca" to quit'], { stdio: 'ignore' })
+  } else if (running.running && process.platform === 'linux') {
+    for (const pid of running.pids) {
+      if (isProcessAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGTERM')
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   const gracefulDeadline = Date.now() + 12_000
@@ -89,7 +121,7 @@ async function stopOrcaCleanly(paths, options = {}) {
     running = detectRunningOrca(paths)
     if (!running.running) {
       await sleep(400)
-      return { hadLaunchAgent, plistPath }
+      return { hadLaunchAgent, plistPath, linuxService }
     }
     await sleep(300)
   }
@@ -110,7 +142,7 @@ async function stopOrcaCleanly(paths, options = {}) {
     running = detectRunningOrca(paths)
     if (!running.running) {
       await sleep(400)
-      return { hadLaunchAgent, plistPath }
+      return { hadLaunchAgent, plistPath, linuxService }
     }
     await sleep(300)
   }
@@ -120,7 +152,7 @@ async function stopOrcaCleanly(paths, options = {}) {
   )
 }
 
-async function relaunchOrca({ hadLaunchAgent, plistPath, appPath, paths }) {
+async function relaunchOrca({ hadLaunchAgent, plistPath, linuxService, appPath, paths }) {
   if (hadLaunchAgent) {
     bootstrapLaunchAgent(plistPath)
     // Give the supervised service up to 5s to acquire the profile lock before activating the window
@@ -130,6 +162,10 @@ async function relaunchOrca({ hadLaunchAgent, plistPath, appPath, paths }) {
       await sleep(250)
     }
   }
+  if (linuxService) {
+    spawnSync('systemctl', ['--user', 'start', linuxService], { stdio: 'ignore' })
+    return
+  }
   if (process.platform === 'darwin') {
     const targetApp = appPath && existsSync(appPath) ? appPath : '/Applications/Orca.app'
     if (existsSync(targetApp)) {
@@ -137,7 +173,8 @@ async function relaunchOrca({ hadLaunchAgent, plistPath, appPath, paths }) {
       return
     }
   }
-  spawnSync('orca', ['open'], { stdio: 'ignore' })
+  const child = spawn('orca', ['open'], { detached: true, stdio: 'ignore' })
+  child.unref()
 }
 
 export async function runJob(jobPath) {
@@ -148,8 +185,10 @@ export async function runJob(jobPath) {
 
   let stopMeta = {
     hadLaunchAgent: false,
-    plistPath: join(homedir(), 'Library', 'LaunchAgents', 'com.stablyai.orca.serve.plist')
+    plistPath: join(homedir(), 'Library', 'LaunchAgents', 'com.stablyai.orca.serve.plist'),
+    linuxService: null
   }
+  let wasRunning = false
 
   try {
     writeStatus(statusPath, {
@@ -163,6 +202,7 @@ export async function runJob(jobPath) {
     // Small pause so any in-flight IPC reply to the plugin panel finishes before Orca exits
     await sleep(500)
 
+    wasRunning = detectRunningOrca(paths).running
     stopMeta = await stopOrcaCleanly(paths, { skipProcessControl: job.skipProcessControl === true })
 
     writeStatus(statusPath, {
@@ -173,12 +213,19 @@ export async function runJob(jobPath) {
       startedAt
     })
 
-    const result =
-      job.action === 'restore'
-        ? restoreBackup(job.orcaDataDir, job.backupId)
-        : applyMovePlan(job.orcaDataDir, job.request)
+    let result
+    if (job.action === 'restore') {
+      result = restoreBackup(job.orcaDataDir, job.backupId)
+    } else if (job.action === 'import-bundle') {
+      result = importChatBundle(job.orcaDataDir, {
+        bundlePath: job.bundlePath,
+        ...job.importOptions
+      })
+    } else {
+      result = applyMovePlan(job.orcaDataDir, job.request)
+    }
 
-    if (job.restartOrca !== false) {
+    if (job.restartOrca !== false && (wasRunning || job.action !== 'import-bundle')) {
       writeStatus(statusPath, {
         jobId: job.jobId,
         action: job.action,

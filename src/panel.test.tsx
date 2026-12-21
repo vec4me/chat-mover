@@ -108,6 +108,18 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
           message: 'Restarting Orca to safely apply: Move "Dietary log" -> "Work".'
         }
       },
+      'bundle.listLocal': () => ({ files: [] }),
+      'remote.peers': () => ({
+        peers: [
+          {
+            hostName: 'jeffs-legion-5',
+            dnsName: 'jeffs-legion-5.example.ts.net',
+            os: 'linux',
+            online: true,
+            ips: ['100.126.93.35']
+          }
+        ]
+      }),
       'job.dismiss': () => ({ ok: true })
     }
   })
@@ -125,6 +137,13 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
   await view.press({ text: 'Confirm Move' })
   await view.settled()
   assert.equal(executed, 1)
+
+  // Switch to Cross-Computer tab
+  await view.select({ label: 'Chat Mover Views' }, 'transfer')
+  await view.settled()
+  assert.ok(view.find({ label: 'Direct Transfer via SSH / Tailscale' }))
+  assert.ok(view.find({ label: 'Export Portable Bundle' }))
+
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

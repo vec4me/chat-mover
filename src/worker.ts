@@ -5,6 +5,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
+  exportChatBundle,
+  importChatBundle,
+  inspectChatBundle,
+  listLocalBundleFiles
+} from './bundle.mjs'
+import {
   applyMovePlan,
   previewMove,
   resolveOrcaPaths,
@@ -13,6 +19,7 @@ import {
   type MoveRequest
 } from './migrator.mjs'
 import type { LastJobStatus } from './protocol'
+import { inspectRemoteOrca, listTailscalePeers, pushChatOverSsh } from './remote-ssh.mjs'
 
 const DISMISSED_JOB_KEY = 'dismissedJobId'
 
@@ -27,13 +34,6 @@ function readLastJobStatus(statusPath: string): LastJobStatus | null {
 
 function getRunnerScriptPath(): string {
   return fileURLToPath(new URL('./detached-runner.mjs', import.meta.url))
-}
-
-export function createWorkerOptions(overrides?: {
-  dataDir?: string
-  spawnDetached?: (jobPath: string) => void
-}) {
-  return overrides ?? {}
 }
 
 export function registerHandlers(
@@ -90,7 +90,6 @@ export function registerHandlers(
   orca.panels.handle('move.execute', async ({ request, restartOrca = true }) => {
     const dataDir = getDataDir()
     const state = scanOrcaState(dataDir)
-    // Validate plan before launching anything
     const plan = previewMove(dataDir, request as MoveRequest)
     const jobId = randomUUID()
     const paths = resolveOrcaPaths(dataDir)
@@ -221,6 +220,108 @@ export function registerHandlers(
       rmSync(getStatusPath(), { force: true })
     }
     return { ok: true }
+  })
+
+  // Cross-computer bundle & SSH handlers
+  orca.panels.handle('bundle.export', async (input) => {
+    return exportChatBundle(getDataDir(), input)
+  })
+
+  orca.panels.handle('bundle.listLocal', async () => {
+    return { files: listLocalBundleFiles() }
+  })
+
+  orca.panels.handle('bundle.inspect', async ({ bundlePath }) => {
+    return inspectChatBundle(bundlePath)
+  })
+
+  orca.panels.handle('bundle.import', async (input) => {
+    const dataDir = getDataDir()
+    const state = scanOrcaState(dataDir)
+    const inspected = inspectChatBundle(input.bundlePath)
+    const jobId = randomUUID()
+    const paths = resolveOrcaPaths(dataDir)
+    const statusPath = getStatusPath()
+    const restartOrca = input.restartOrca ?? true
+
+    if (!state.orcaRunning) {
+      const result = importChatBundle(dataDir, {
+        bundlePath: input.bundlePath,
+        targetRepoId: input.targetRepoId,
+        targetWorktreeId: input.targetWorktreeId,
+        newDisplayName: input.newDisplayName,
+        importAsCopy: input.importAsCopy
+      })
+      const nextState = scanOrcaState(dataDir)
+      const jobRecord: LastJobStatus = {
+        jobId,
+        action: 'import-bundle',
+        status: 'completed',
+        step: 'done',
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
+        result
+      }
+      mkdirSync(paths.backupsDir, { recursive: true })
+      writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
+      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord })
+      return {
+        mode: 'inline',
+        jobId,
+        status: 'completed',
+        message: `Imported "${result.displayName}" into "${result.targetRepoName}" (backup ${result.backupId}).`,
+        result
+      }
+    }
+
+    mkdirSync(paths.backupsDir, { recursive: true })
+    const jobPath = join(paths.backupsDir, `pending-import-${jobId}.json`)
+    writeFileSync(
+      jobPath,
+      JSON.stringify(
+        {
+          jobId,
+          action: 'import-bundle',
+          orcaDataDir: paths.dataDir,
+          statusPath,
+          bundlePath: input.bundlePath,
+          importOptions: {
+            targetRepoId: input.targetRepoId,
+            targetWorktreeId: input.targetWorktreeId,
+            newDisplayName: input.newDisplayName,
+            importAsCopy: input.importAsCopy
+          },
+          restartOrca,
+          appPath: '/Applications/Orca.app'
+        },
+        null,
+        2
+      )
+    )
+    orca.log(
+      `Launching detached bundle import ${jobId}: "${inspected.manifest.workspace.displayName}"`
+    )
+    spawnDetachedRunner(jobPath)
+
+    return {
+      mode: 'detached',
+      jobId,
+      status: 'stopping-orca',
+      message: `Restarting Orca to safely import "${inspected.manifest.workspace.displayName}". A full backup will be saved first.`
+    }
+  })
+
+  orca.panels.handle('remote.peers', async () => {
+    return { peers: listTailscalePeers() }
+  })
+
+  orca.panels.handle('remote.inspect', async ({ sshTarget }) => {
+    return inspectRemoteOrca(sshTarget)
+  })
+
+  orca.panels.handle('remote.push', async (input) => {
+    orca.log(`Pushing chat ${input.sourceWorktreeId} over SSH to ${input.sshTarget}`)
+    return pushChatOverSsh(getDataDir(), input)
   })
 }
 
