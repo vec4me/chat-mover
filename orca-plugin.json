@@ -2,7 +2,7 @@
    "manifestVersion": 2,
    "id": "chat-mover",
    "name": "Chat Mover",
-   "version": "0.6.0",
+   "version": "0.7.0",
    "description": "Move Orca chats and folder workspaces between projects locally or across computers (portable bundles and SSH/Tailscale) with atomic SQLite migration and automatic backups.",
    "author": {
       "name": "Jeffrey Skinner",
@@ -12,7 +12,7 @@
    "repository": "https://github.com/vec4me/chat-mover",
    "homepage": "https://github.com/vec4me/chat-mover",
    "engines": {
-      "orca": ">=1.4.248"
+      "orca": ">=1.4.276"
    },
    "execution": "trusted-worker",
    "pluginApi": 1,
@@ -25,6 +25,16 @@
             "icon": "folder",
             "entry": "src/_panel.tsx",
             "ui": "components"
+         }
+      ],
+      "mcpServers": [
+         {
+            "name": "chat-mover",
+            "command": "node",
+            "args": [
+               "-e",
+               "const fs=require(\"fs\"),path=require(\"path\"),os=require(\"os\"),url=require(\"url\");const h=os.homedir(),ad=process.env.APPDATA||path.join(h,\"AppData\",\"Roaming\"),xc=process.env.XDG_CONFIG_HOME||path.join(h,\".config\");const dd=process.env.ORCA_DATA_DIR||(process.platform===\"darwin\"?path.join(h,\"Library\",\"Application Support\",\"orca\"):process.platform===\"win32\"?path.join(ad,\"orca\"):path.join(xc,\"orca\"));const cs=[];if(fs.existsSync(\"src/_mcp.mjs\"))cs.push(path.resolve(\"src/_mcp.mjs\"));for(const base of[dd,path.join(h,\".orca\")]){const pd=path.join(base,\"plugins\");if(fs.existsSync(pd)){for(const d of fs.readdirSync(pd)){const p=path.join(pd,d),cur=path.join(p,\"current\");if(fs.existsSync(cur)){const v=fs.readFileSync(cur,\"utf8\").trim();if(v)cs.push(path.join(p,v,\"src\",\"_mcp.mjs\"))}cs.push(path.join(p,\"src\",\"_mcp.mjs\"))}}const sj=path.join(base,\"settings.json\");try{const s=JSON.parse(fs.readFileSync(sj,\"utf8\"));for(const dp of s.devPluginPaths||[])cs.push(path.join(dp,\"src\",\"_mcp.mjs\"))}catch{}}let entry=null;for(const f of cs){if(!fs.existsSync(f))continue;try{const m=JSON.parse(fs.readFileSync(path.join(path.dirname(f),\"..\",\"orca-plugin.json\"),\"utf8\"));if(m.id===\"chat-mover\"){entry=f;break}}catch{}}if(!entry){process.stderr.write(\"chat-mover MCP entrypoint not found\\n\");process.exit(1)}import(url.pathToFileURL(entry).href).catch(e=>{process.stderr.write(String(e&&e.stack||e)+\"\\n\");process.exit(1)});"
+            ]
          }
       ]
    },

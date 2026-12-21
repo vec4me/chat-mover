@@ -6,3 +6,4 @@ Chat Mover Goals
 [x] Cross-computer .orca-chat.tar.gz bundles with SHA-256 integrity and Claude copy isolation
 [x] Direct async SSH/Tailscale transfers across MacBook Pro, Legion 5, and Mac Mini
 [x] Top-level tests/ suite and jeffs_general.men codebase alignment
+[x] Contributed MCP server ("chat-mover") for automatic LLM agent discovery inside Orca

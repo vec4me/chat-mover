@@ -7,3 +7,4 @@ What it does:
 - Save a full database backup before any edit, and restore, prune, or delete backups from the Backups tab.
 - Export portable chat bundles (.orca-chat.tar.gz) with SHA-256 verification and import them on another machine.
 - Push chats directly over Tailscale or SSH with automatic remote Orca restart.
+- Expose an MCP server ("chat-mover") so AI agents launched inside Orca can inspect projects/chats and preview or run moves automatically.

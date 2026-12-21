@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
+import { handleMcpLine } from "../src/mcp.mjs"
 import { runJob } from "../src/runner.mjs"
 import {
    applyMovePlan,
@@ -160,6 +161,160 @@ test("cross-platform core CI: move, prune backups, bundle checksum tamper detect
       restoreBackup(dir, m2.backupId)
       assert.equal(deleteBackup(dir, m2.backupId).ok, true)
       assert.equal(scanOrcaState(dir).backups.length, 0)
+   } finally {
+      rmSync(dir, { recursive: true, force: true })
+   }
+})
+
+test("MCP protocol server: initialize, tools/list, dry-run, offline move, queued live move, and stdio pipe", async () => {
+   const { dir, wtA } = makeCoreEnv()
+   try {
+      const badJson = await handleMcpLine("{bad", { dataDir: dir })
+      assert.equal(badJson.error.code, -32700)
+
+      const notif = await handleMcpLine(
+         JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+         { dataDir: dir }
+      )
+      assert.equal(notif, null)
+
+      const initRes = await handleMcpLine(
+         JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+         { dataDir: dir }
+      )
+      assert.equal(initRes.result.protocolVersion, "2025-03-26")
+      assert.equal(initRes.result.serverInfo.name, "chat-mover")
+
+      const listRes = await handleMcpLine(
+         JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+         { dataDir: dir }
+      )
+      assert.equal(listRes.result.tools.length >= 9, true)
+
+      const scanRes = await handleMcpLine(
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "list_chats_and_projects", arguments: { projectQuery: "alpha" } }
+         }),
+         { dataDir: dir }
+      )
+      const scanData = JSON.parse(scanRes.result.content[0].text)
+      assert.equal(scanData.projects.length, 1)
+      assert.equal(scanData.workspaces.length, 1)
+
+      const previewRes = await handleMcpLine(
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: {
+               name: "preview_move_chat",
+               arguments: { sourceWorktreeId: wtA, targetRepoId: "repo-b" }
+            }
+         }),
+         { dataDir: dir }
+      )
+      const previewData = JSON.parse(previewRes.result.content[0].text)
+      assert.equal(previewData.targetRepoId, "repo-b")
+
+      const moveRes = await handleMcpLine(
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: {
+               name: "move_chat",
+               arguments: { sourceWorktreeId: wtA, targetRepoId: "repo-b" }
+            }
+         }),
+         { dataDir: dir }
+      )
+      const moveData = JSON.parse(moveRes.result.content[0].text)
+      assert.equal(moveData.queued, false)
+      assert.equal(moveData.plan.targetRepoId, "repo-b")
+
+      writeFileSync(join(dir, "orcad.lock"), JSON.stringify({ pid: process.pid, role: "desktop" }))
+      const dryRunSpawns = []
+      const queuedRes = await handleMcpLine(
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: {
+               name: "move_chat",
+               arguments: { sourceWorktreeId: moveData.plan.targetWorktreeId, targetRepoId: "repo-a" }
+            }
+         }),
+         { dataDir: dir, dryRunSpawns }
+      )
+      const queuedData = JSON.parse(queuedRes.result.content[0].text)
+      assert.equal(queuedData.queued, true)
+      assert.equal(dryRunSpawns.length, 1)
+      rmSync(join(dir, "orcad.lock"), { force: true })
+
+      const stdioInput = [
+         JSON.stringify({ jsonrpc: "2.0", id: 10, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+         JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "tools/call",
+            params: { name: "list_chats_and_projects", arguments: {} }
+         })
+      ].join("\n") + "\n"
+      const proc = spawnSync(process.execPath, ["src/_mcp.mjs"], {
+         input: stdioInput,
+         encoding: "utf8",
+         env: { ...process.env, ORCA_CHAT_MOVER_DATA_DIR: dir }
+      })
+      assert.equal(proc.status, 0, proc.stderr)
+      const lines = proc.stdout.trim().split("\n")
+      assert.equal(lines.length, 2)
+      assert.equal(JSON.parse(lines[0]).result.protocolVersion, "2024-11-05")
+      const stdioScan = JSON.parse(JSON.parse(lines[1]).result.content[0].text)
+      assert.equal(stdioScan.projects.length, 2)
+   } finally {
+      rmSync(dir, { recursive: true, force: true })
+   }
+})
+
+test("moving the last chat of a project leaves source project intact with zero workspaces and valid DB", () => {
+   const { dir, wtA } = makeCoreEnv()
+   try {
+      const pDbWrite = new DatabaseSync(join(dir, "profiles", "local-default", "profile-state.db"))
+      writeDomain(pDbWrite, "ui", { lastActiveWorktreeId: wtA, lastActiveRepoId: "repo-a" }, 2, 1700000001000)
+      setProfileRevision(pDbWrite, 2)
+      pDbWrite.close()
+
+      const res = applyMovePlan(dir, {
+         mode: "sessions",
+         sourceWorktreeId: wtA,
+         sessionIds: ["sess-core-1"],
+         targetRepoId: "repo-b",
+         cleanupEmptySource: true
+      })
+      assert.equal(res.plan.targetRepoId, "repo-b")
+
+      const pDbRead = new DatabaseSync(join(dir, "profiles", "local-default", "profile-state.db"), {
+         readOnly: true
+      })
+      verifyProfileStateDb(pDbRead)
+      pDbRead.close()
+
+      const after = scanOrcaState(dir)
+      let alpha = null
+      let beta = null
+      for (const proj of after.projects) {
+         if (proj.id === "repo-a") alpha = proj
+         if (proj.id === "repo-b") beta = proj
+      }
+      assert.ok(alpha)
+      assert.equal(alpha.workspaceCount, 0)
+      assert.equal(alpha.chatCount, 0)
+      assert.equal(beta.workspaceCount, 1)
+      assert.equal(beta.chatCount, 1)
    } finally {
       rmSync(dir, { recursive: true, force: true })
    }
