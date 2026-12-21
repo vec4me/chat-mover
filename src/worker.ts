@@ -43,6 +43,7 @@ function defaultSpawnDetached(jobPath: string): void {
   const child = spawn(process.execPath, [runnerPath, jobPath], {
     detached: true,
     stdio: 'ignore',
+    windowsHide: true,
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1'
@@ -70,7 +71,7 @@ export function registerHandlers(
     const last = readJsonFile<LastJobStatus>(getStatusPath())
     if (!last) return null
     const dismissed = await orca.storage.get(DISMISSED_JOB_KEY)
-    if (dismissed === last.jobId && last.status !== 'running') {
+    if (dismissed === last.jobId) {
       return null
     }
     return last

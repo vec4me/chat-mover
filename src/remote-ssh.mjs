@@ -98,23 +98,22 @@ function getModuleBundleArchive() {
   return execFileSync('tar', ['-czf', '-', '-C', srcDir, ...files])
 }
 
-// Remote shell helper: locates Node >= 22 (with node:sqlite) or Orca's ELECTRON_RUN_AS_NODE=1
-const REMOTE_FIND_NODE_SH = `
-find_node() {
+// Remote shell helper: locates Node >= 22 (with node:sqlite) or Orca's ELECTRON_RUN_AS_NODE=1 and runs a .mjs file
+const REMOTE_RUN_NODE_SH = `
+run_node_file() {
   for cand in "$(command -v node 2>/dev/null || true)" "$HOME/.local/bin/node" "/opt/homebrew/bin/node" "/usr/local/bin/node" "$HOME/.openclaw/tools/node/bin/node"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-      if "$cand" -e "require('node:sqlite')" >/dev/null 2>&1; then
-        echo "$cand"
-        return 0
-      fi
+    if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -e "require('node:sqlite')" >/dev/null 2>&1; then
+      "$cand" "$1"
+      return $?
     fi
   done
   for app in "/Applications/Orca.app/Contents/MacOS/Orca" "/opt/Orca/orca-ide" "$HOME/.cache/orca/appimage"/*/*/orca-ide; do
     if [ -x "$app" ] && ELECTRON_RUN_AS_NODE=1 "$app" -e "require('node:sqlite')" >/dev/null 2>&1; then
-      echo "ELECTRON_RUN_AS_NODE=1 $app"
-      return 0
+      ELECTRON_RUN_AS_NODE=1 "$app" "$1"
+      return $?
     fi
   done
+  echo "No Node >=22 with node:sqlite or Orca binary found on remote host." >&2
   return 1
 }
 `
@@ -138,24 +137,23 @@ export function inspectRemoteOrca(sshTargetRaw) {
   try {
     const script = `
 set -e
-${REMOTE_FIND_NODE_SH}
-NODE_CMD=$(find_node) || { echo "No Node >=22 with node:sqlite or Orca binary found on remote host." >&2; exit 1; }
+${REMOTE_RUN_NODE_SH}
 cd ${remoteDir}
-eval "$NODE_CMD" -e '
-import("./migrator.mjs").then(async ({ scanOrcaState }) => {
-  const os = await import("node:os");
-  const scan = scanOrcaState();
-  console.log(JSON.stringify({
-    hostname: os.hostname(),
-    platform: process.platform,
-    dataDir: scan.dataDir,
-    profileId: scan.profileId,
-    orcaRunning: scan.orcaRunning,
-    projects: scan.projects,
-    workspaces: scan.workspaces
-  }));
-}).catch(err => { console.error(err.message); process.exit(1); });
-'
+cat > _inspect.mjs << 'ORCA_INSPECT_EOF'
+import os from 'node:os';
+import { scanOrcaState } from './migrator.mjs';
+const scan = scanOrcaState();
+console.log(JSON.stringify({
+  hostname: os.hostname(),
+  platform: process.platform,
+  dataDir: scan.dataDir,
+  profileId: scan.profileId,
+  orcaRunning: scan.orcaRunning,
+  projects: scan.projects,
+  workspaces: scan.workspaces
+}));
+ORCA_INSPECT_EOF
+run_node_file _inspect.mjs
 `
     const out = runSsh(sshTarget, script)
     const parsed = JSON.parse(out.trim().split('\n').pop())
@@ -234,17 +232,17 @@ export function pushChatOverSsh(orcaDataDir, options) {
 
     const remoteScript = `
 set -e
-${REMOTE_FIND_NODE_SH}
-NODE_CMD=$(find_node) || { echo "No Node >=22 with node:sqlite or Orca binary found on remote host." >&2; exit 1; }
+${REMOTE_RUN_NODE_SH}
 cat > ${remoteDir}/job.json << 'ORCA_JOB_EOF'
 ${jobSpec}
 ORCA_JOB_EOF
 cd ${remoteDir}
-eval "$NODE_CMD" -e '
-import { runJob } from "./detached-runner.mjs";
-const result = await runJob("./job.json");
+cat > _push.mjs << 'ORCA_PUSH_EOF'
+import { runJob } from './detached-runner.mjs';
+const result = await runJob('./job.json');
 console.log(JSON.stringify({ ok: true, result }));
-'
+ORCA_PUSH_EOF
+run_node_file _push.mjs
 `
     const out = runSsh(sshTarget, remoteScript)
     const parsed = JSON.parse(out.trim().split('\n').pop())

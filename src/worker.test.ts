@@ -829,3 +829,58 @@ test('edge case: stale lock PID, same-project extract, git worktree shell preser
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('edge case: job.dismiss clears running banner and local move releases live lease', async () => {
+  const { dir, wtSubA } = createSyntheticOrcaEnv({ liveOrca: false })
+  try {
+    // 1. Mark sess-1 lease as live in DB, move locally, and confirm lease is released cleanly
+    const sDb = new DatabaseSync(join(dir, 'agent-session-domain.db'))
+    const row = sDb
+      .prepare(
+        `SELECT session_id, record_json FROM agent_session_records WHERE json_extract(record_json, '$.location.workspaceId') = ?`
+      )
+      .get(wtSubA) as { session_id: string; record_json: string }
+    const rec = JSON.parse(row.record_json)
+    rec.lease = {
+      sessionId: row.session_id,
+      claimStatus: 'live',
+      ownerProcess: { pid: 4444 },
+      runtimeFence: 3
+    }
+    sDb.prepare(`UPDATE agent_session_records SET record_json = ? WHERE session_id = ?`).run(
+      JSON.stringify(rec),
+      row.session_id
+    )
+    sDb.close()
+
+    applyMovePlan(dir, { mode: 'workspace', sourceWorktreeId: wtSubA, targetRepoId: 'repo-b' })
+    const sDbCheck = new DatabaseSync(join(dir, 'agent-session-domain.db'), { readOnly: true })
+    const movedRow = sDbCheck
+      .prepare(`SELECT record_json FROM agent_session_records WHERE session_id = ?`)
+      .get(row.session_id) as { record_json: string }
+    const movedRec = JSON.parse(movedRow.record_json)
+    assert.equal(movedRec.lease.claimStatus, 'released')
+    assert.equal(movedRec.lease.ownerProcess, null)
+    sDbCheck.close()
+
+    // 2. Simulate a crashed/stuck running last-job.json and verify job.dismiss hides it
+    const statusPath = join(dir, 'profiles', 'local-default', 'chat-mover-backups', 'last-job.json')
+    writeFileSync(
+      statusPath,
+      JSON.stringify({ jobId: 'stuck-job-1', action: 'move', status: 'running', step: 'stopping-orca', startedAt: 1700000000000 })
+    )
+    const host = mockHost()
+    const worker = await mountWorker(
+      { default: (orca) => registerHandlers(orca, { dataDir: dir }) },
+      { host }
+    )
+    const beforeDismiss = await worker.request('state.scan')
+    assert.equal(beforeDismiss.lastJob?.jobId, 'stuck-job-1')
+    await worker.request('job.dismiss')
+    const afterDismiss = await worker.request('state.scan')
+    assert.equal(afterDismiss.lastJob, null)
+    await worker.deactivate()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

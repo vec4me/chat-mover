@@ -772,7 +772,10 @@ export function importChatBundle(orcaDataDir, options) {
           encodeClaudeProjectDir(targetRepo.path)
         )
         mkdirSync(claudeDestDir, { recursive: true })
-        cpSync(srcClaude, claudeDestDir, { recursive: true, force: true })
+        const existingTranscript = join(claudeDestDir, `${sm.nativeId}.jsonl`)
+        if (!importAsCopy || !existsSync(existingTranscript)) {
+          cpSync(srcClaude, claudeDestDir, { recursive: true, force: true })
+        }
       }
 
       const srcCodex = join(filesRoot, 'codex-transcripts', sm.sessionId)

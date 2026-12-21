@@ -308,7 +308,9 @@ function selectTargetProject(repoId: string): void {
   const scan = read(scanAtom)
   const proj = scan?.projects.find((p) => p.id === repoId)
   if (proj?.kind === 'git') {
-    const ws = scan?.workspaces.find((w) => w.repoId === repoId)
+    const ws =
+      scan?.workspaces.find((w) => w.repoId === repoId && w.isMainWorktree) ??
+      scan?.workspaces.find((w) => w.repoId === repoId)
     set(targetWorktreeIdAtom, ws?.worktreeId ?? `${proj.id}::${proj.path}`)
   } else {
     set(targetWorktreeIdAtom, '__new__')

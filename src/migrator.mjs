@@ -1170,6 +1170,21 @@ export function applyBatchMovePlan(orcaDataDir, requests, options = {}) {
         workspaceId: dest.targetWorktreeId,
         workspaceKind: rec.location?.workspaceKind ?? 'git-worktree'
       }
+      if (rec.lease && typeof rec.lease === 'object' && rec.lease.claimStatus === 'live') {
+        rec.lease = {
+          ...rec.lease,
+          sessionId: sid,
+          ownerProcess: null,
+          reservedSpawnToken: null,
+          claimStatus: 'released',
+          deathEvidence: {
+            kind: 'exit-observed',
+            detail: 'moved by Chat Mover',
+            observedAt: now,
+            ownerFence: rec.lease.runtimeFence ?? 1
+          }
+        }
+      }
       rec.updatedAt = now
       updateRecord.run(JSON.stringify(rec), sid)
       updateChatState.run(dest.targetWorktreeId, sid)

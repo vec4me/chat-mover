@@ -172,6 +172,8 @@ function relaunchOrcaPortably({ orcaCliCommand, orcaExecPath, guiEnv }) {
     const child = spawn(cli, ['open'], {
       detached: true,
       stdio: 'ignore',
+      windowsHide: true,
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cli),
       env
     })
     child.unref()
@@ -182,6 +184,7 @@ function relaunchOrcaPortably({ orcaCliCommand, orcaExecPath, guiEnv }) {
     const child = spawn(orcaExecPath, [], {
       detached: true,
       stdio: 'ignore',
+      windowsHide: true,
       env
     })
     child.unref()
