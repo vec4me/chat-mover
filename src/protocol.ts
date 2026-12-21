@@ -22,6 +22,7 @@ export type LastJobStatus = {
   startedAt: number
   updatedAt?: number
   finishedAt?: number
+  restartedOrca?: boolean
   result?:
     | MoveExecutionResult
     | BatchMoveExecutionResult
@@ -30,21 +31,11 @@ export type LastJobStatus = {
   error?: string
 }
 
-export type StagedJobInfo = {
-  jobId: string
-  action: 'move' | 'batch-move' | 'restore' | 'import-bundle'
-  summary: string
-  jobPath: string
-  command: string
-  createdAt: number
-}
-
 export type MoveTriggerResult = {
-  mode: 'inline' | 'staged'
+  mode: 'inline' | 'detached'
   jobId: string
-  status: 'completed' | 'staged'
+  status: 'completed' | 'stopping-orca'
   message: string
-  stagedJob?: StagedJobInfo
   result?:
     | MoveExecutionResult
     | BatchMoveExecutionResult
@@ -59,7 +50,6 @@ declare module 'orca' {
       output: {
         state: OrcaScanResult
         lastJob: LastJobStatus | null
-        stagedJob: StagedJobInfo | null
       }
     }
     /** Compute a dry-run migration plan and list every DB mutation without touching disk. */
@@ -67,7 +57,7 @@ declare module 'orca' {
       input: { request: MoveRequest }
       output: { plan: MovePlan }
     }
-    /** Apply a move immediately when offline, or stage it with a portable apply command when Orca is running. */
+    /** Apply a move immediately when offline, or restart Orca cleanly via portable detached runner when live. */
     'move.execute': {
       input: { request: MoveRequest }
       output: MoveTriggerResult
@@ -77,12 +67,12 @@ declare module 'orca' {
       input: { requests: MoveRequest[] }
       output: { batch: BatchMovePlan }
     }
-    /** Apply a batch move immediately when offline, or stage it when Orca is running. */
+    /** Apply a batch move immediately when offline, or restart Orca cleanly when live. */
     'move.executeBatch': {
       input: { requests: MoveRequest[] }
       output: MoveTriggerResult
     }
-    /** Restore both Orca databases from a saved backup (immediate when offline, staged when running). */
+    /** Restore both Orca databases from a saved backup. */
     'backup.restore': {
       input: { backupId: string }
       output: MoveTriggerResult
@@ -91,16 +81,12 @@ declare module 'orca' {
     'job.dismiss': {
       output: { ok: true }
     }
-    /** Clear the currently staged pending job file. */
-    'job.clearStaged': {
-      output: { ok: true }
-    }
     /** Export a chat workspace or session(s) as a portable `.orca-chat.tar.gz` bundle. */
     'bundle.export': {
       input: { sourceWorktreeId: string; sessionIds?: string[]; outputPath?: string }
       output: ExportBundleResult
     }
-    /** List `.orca-chat.tar.gz` bundles in Downloads and Desktop. */
+    /** List `.orca-chat.tar.gz` bundles in Downloads/Desktop. */
     'bundle.listLocal': {
       output: { files: LocalBundleFile[] }
     }
@@ -109,7 +95,7 @@ declare module 'orca' {
       input: { bundlePath: string }
       output: { ok: true; bundlePath: string; manifest: ChatBundleManifest }
     }
-    /** Import a `.orca-chat.tar.gz` bundle into a project on this computer. */
+    /** Import a portable `.orca-chat.tar.gz` bundle into a project on this computer. */
     'bundle.import': {
       input: {
         bundlePath: string
@@ -120,16 +106,16 @@ declare module 'orca' {
       }
       output: MoveTriggerResult
     }
-    /** List Tailscale peers available as quick SSH targets. */
+    /** Discover online Tailscale peers for one-click cross-computer transfers. */
     'remote.peers': {
       output: { peers: TailscalePeer[] }
     }
-    /** Inspect a remote computer's Orca projects over SSH. */
+    /** Inspect remote Orca projects and running status over SSH. */
     'remote.inspect': {
       input: { sshTarget: string }
       output: RemoteScanResult
     }
-    /** Export a local chat and push/import it directly onto a remote computer over SSH. */
+    /** Export, upload, backup, import, and restart remote Orca over SSH in one click. */
     'remote.push': {
       input: {
         sshTarget: string
@@ -144,11 +130,10 @@ declare module 'orca' {
     }
   }
 
-  interface PluginPanelEvents {
+  interface PluginEvents {
     'state.updated': {
       state: OrcaScanResult
       lastJob: LastJobStatus | null
-      stagedJob: StagedJobInfo | null
     }
   }
 }

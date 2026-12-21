@@ -397,39 +397,25 @@ test('worker handlers execute inline offline and spawn detached runner when Orca
     assert.equal(worker1.posts.some((p) => p.event === 'state.updated'), true)
     await worker1.deactivate()
 
-    // Live Orca -> staged job path (platform-independent)
+    // Live Orca -> portable detached runner path (no OS service manager)
+    const spawned: string[] = []
     const host2 = mockHost()
     const worker2 = await mountWorker(
       {
-        default: (orca) => registerHandlers(orca, { dataDir: live.dir })
+        default: (orca) =>
+          registerHandlers(orca, {
+            dataDir: live.dir,
+            spawnDetached: (jobPath) => spawned.push(jobPath)
+          })
       },
       { host: host2 }
     )
     const execLive = await worker2.request('move.execute', {
       request: { mode: 'workspace', sourceWorktreeId: live.wtSubA, targetRepoId: 'repo-b' }
     })
-    assert.equal(execLive.mode, 'staged')
-    assert.equal(execLive.status, 'staged')
-    assert.ok(execLive.stagedJob)
-    assert.equal(execLive.stagedJob.command.includes('detached-runner.mjs'), true)
-
-    // Runner refuses while Orca lock is present
-    await assert.rejects(() => runJob(execLive.stagedJob!.jobPath), /Quit Orca first/)
-
-    // Once Orca stops (lock removed), portable runner applies cleanly
-    const { unlinkSync } = await import('node:fs')
-    unlinkSync(join(live.dir, 'orcad.lock'))
-    await runJob(execLive.stagedJob!.jobPath)
-    const liveAfter = scanOrcaState(live.dir)
-    assert.equal(
-      liveAfter.workspaces.some(
-        (w) => w.worktreeId === 'repo-b::/tmp/proj-b::workspace:11111111-1111-4111-8111-111111111111'
-      ),
-      true
-    )
-
-    const cleared = await worker2.request('job.clearStaged')
-    assert.equal(cleared.ok, true)
+    assert.equal(execLive.mode, 'detached')
+    assert.equal(execLive.status, 'stopping-orca')
+    assert.equal(spawned.length, 1)
     await worker2.deactivate()
   } finally {
     rmSync(offline.dir, { recursive: true, force: true })
@@ -449,6 +435,8 @@ test('portable runner executes job file and writes completion status', async () 
         action: 'move',
         orcaDataDir: dir,
         statusPath,
+        restartOrca: false,
+        skipProcessControl: true,
         request: { mode: 'workspace', sourceWorktreeId: wtSubA, targetRepoId: 'repo-b' }
       })
     )

@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
@@ -20,7 +20,7 @@ import {
   scanOrcaState,
   type MoveRequest
 } from './migrator.mjs'
-import type { LastJobStatus, StagedJobInfo } from './protocol'
+import type { LastJobStatus } from './protocol'
 import { inspectRemoteOrca, listTailscalePeers, pushChatOverSsh } from './remote-ssh.mjs'
 
 const DISMISSED_JOB_KEY = 'dismissedJobId'
@@ -38,54 +38,32 @@ function getRunnerScriptPath(): string {
   return fileURLToPath(new URL('./detached-runner.mjs', import.meta.url))
 }
 
-function hasSystemNodeWithSqlite(): boolean {
-  try {
-    const res = spawnSync('node', ['-e', "require('node:sqlite')"], {
-      stdio: 'ignore',
-      timeout: 2000
-    })
-    return res.status === 0
-  } catch {
-    return false
-  }
-}
-
-function quoteShellArg(value: string): string {
-  if (process.platform === 'win32') {
-    return `"${value.replace(/"/g, '\\"')}"`
-  }
-  return `'${value.replace(/'/g, `'\\''`)}'`
-}
-
-function buildPortableApplyCommand(runnerPath: string, jobPath: string): string {
-  const execBase = basename(process.execPath).toLowerCase()
-  if (execBase === 'node' || execBase === 'node.exe' || hasSystemNodeWithSqlite()) {
-    return `node ${quoteShellArg(runnerPath)} ${quoteShellArg(jobPath)}`
-  }
-  if (process.platform === 'win32') {
-    return `$env:ELECTRON_RUN_AS_NODE="1"; & ${quoteShellArg(process.execPath)} ${quoteShellArg(runnerPath)} ${quoteShellArg(jobPath)}`
-  }
-  return `ELECTRON_RUN_AS_NODE=1 ${quoteShellArg(process.execPath)} ${quoteShellArg(runnerPath)} ${quoteShellArg(jobPath)}`
+function defaultSpawnDetached(jobPath: string): void {
+  const runnerPath = getRunnerScriptPath()
+  const child = spawn(process.execPath, [runnerPath, jobPath], {
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1'
+    }
+  })
+  child.unref()
 }
 
 export function registerHandlers(
   orca: OrcaWorkerApi,
   options: {
     dataDir?: string
+    spawnDetached?: (jobPath: string) => void
   } = {}
 ): void {
   const getDataDir = () => options.dataDir ?? process.env.ORCA_CHAT_MOVER_DATA_DIR
+  const spawnDetached = options.spawnDetached ?? defaultSpawnDetached
+
   const getStatusPath = () => {
     const paths = resolveOrcaPaths(getDataDir())
     return join(paths.backupsDir, 'last-job.json')
-  }
-  const getStagedMetaPath = () => {
-    const paths = resolveOrcaPaths(getDataDir())
-    return join(paths.backupsDir, 'staged-job-meta.json')
-  }
-  const getStagedJobPath = () => {
-    const paths = resolveOrcaPaths(getDataDir())
-    return join(paths.backupsDir, 'staged-job.json')
   }
 
   const readVisibleLastJob = async (): Promise<LastJobStatus | null> => {
@@ -98,28 +76,24 @@ export function registerHandlers(
     return last
   }
 
-  const readStagedJob = (lastJob: LastJobStatus | null): StagedJobInfo | null => {
-    const meta = readJsonFile<StagedJobInfo>(getStagedMetaPath())
-    if (!meta) return null
-    if (lastJob && lastJob.jobId === meta.jobId && lastJob.status === 'completed') {
-      rmSync(getStagedMetaPath(), { force: true })
-      rmSync(getStagedJobPath(), { force: true })
-      return null
-    }
-    if (!existsSync(meta.jobPath)) return null
-    return meta
-  }
-
-  const stageJob = (
-    action: StagedJobInfo['action'],
+  const enqueueDetachedJob = async (
+    action: LastJobStatus['action'],
     summary: string,
     payload: Record<string, unknown>
-  ): StagedJobInfo => {
+  ): Promise<string> => {
     const paths = resolveOrcaPaths(getDataDir())
     mkdirSync(paths.backupsDir, { recursive: true })
     const jobId = randomUUID()
-    const jobPath = getStagedJobPath()
+    const jobPath = join(paths.backupsDir, `pending-job-${jobId.slice(0, 8)}.json`)
     const statusPath = getStatusPath()
+    const jobRecord: LastJobStatus = {
+      jobId,
+      action,
+      status: 'running',
+      step: 'stopping-orca',
+      startedAt: Date.now()
+    }
+    writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
     writeFileSync(
       jobPath,
       JSON.stringify(
@@ -128,30 +102,24 @@ export function registerHandlers(
           action,
           orcaDataDir: paths.dataDir,
           statusPath,
+          orcaCliCommand: process.env.ORCA_CLI_COMMAND || undefined,
+          restartOrca: true,
           ...payload
         },
         null,
         2
       )
     )
-    const staged: StagedJobInfo = {
-      jobId,
-      action,
-      summary,
-      jobPath,
-      command: buildPortableApplyCommand(getRunnerScriptPath(), jobPath),
-      createdAt: Date.now()
-    }
-    writeFileSync(getStagedMetaPath(), JSON.stringify(staged, null, 2))
-    orca.log(`Staged Chat Mover ${action} job ${jobId}: ${summary}`)
-    return staged
+    await orca.storage.set(DISMISSED_JOB_KEY, '')
+    orca.log(`Launching portable detached Chat Mover job ${jobId}: ${summary}`)
+    spawnDetached(jobPath)
+    return jobId
   }
 
   orca.panels.handle('state.scan', async () => {
     const state = scanOrcaState(getDataDir())
     const lastJob = await readVisibleLastJob()
-    const stagedJob = readStagedJob(lastJob)
-    return { state, lastJob, stagedJob }
+    return { state, lastJob }
   })
 
   orca.panels.handle('move.preview', async ({ request }) => {
@@ -181,7 +149,7 @@ export function registerHandlers(
       }
       mkdirSync(paths.backupsDir, { recursive: true })
       writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
-      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord, stagedJob: null })
+      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord })
       return {
         mode: 'inline',
         jobId,
@@ -191,13 +159,12 @@ export function registerHandlers(
       }
     }
 
-    const stagedJob = stageJob('move', plan.summary, { request })
+    const jobId = await enqueueDetachedJob('move', plan.summary, { request })
     return {
-      mode: 'staged',
-      jobId: stagedJob.jobId,
-      status: 'staged',
-      stagedJob,
-      message: `Staged: ${plan.summary}. Quit Orca, run the command shown, then reopen Orca.`
+      mode: 'detached',
+      jobId,
+      status: 'stopping-orca',
+      message: `Restarting Orca cleanly to apply: ${plan.summary}.`
     }
   })
 
@@ -228,7 +195,7 @@ export function registerHandlers(
       }
       mkdirSync(paths.backupsDir, { recursive: true })
       writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
-      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord, stagedJob: null })
+      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord })
       return {
         mode: 'inline',
         jobId,
@@ -238,13 +205,12 @@ export function registerHandlers(
       }
     }
 
-    const stagedJob = stageJob('batch-move', batch.summary, { requests })
+    const jobId = await enqueueDetachedJob('batch-move', batch.summary, { requests })
     return {
-      mode: 'staged',
-      jobId: stagedJob.jobId,
-      status: 'staged',
-      stagedJob,
-      message: `Staged: ${batch.summary}. Quit Orca, run the command shown, then reopen Orca.`
+      mode: 'detached',
+      jobId,
+      status: 'stopping-orca',
+      message: `Restarting Orca cleanly to apply: ${batch.summary}.`
     }
   })
 
@@ -273,7 +239,7 @@ export function registerHandlers(
       }
       mkdirSync(paths.backupsDir, { recursive: true })
       writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
-      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord, stagedJob: null })
+      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord })
       return {
         mode: 'inline',
         jobId,
@@ -283,13 +249,12 @@ export function registerHandlers(
       }
     }
 
-    const stagedJob = stageJob('restore', `Restore backup ${backupId}`, { backupId })
+    const jobId = await enqueueDetachedJob('restore', `Restore backup ${backupId}`, { backupId })
     return {
-      mode: 'staged',
-      jobId: stagedJob.jobId,
-      status: 'staged',
-      stagedJob,
-      message: `Staged restore of ${backupId}. Quit Orca, run the command shown, then reopen Orca.`
+      mode: 'detached',
+      jobId,
+      status: 'stopping-orca',
+      message: `Restarting Orca cleanly to restore backup ${backupId}.`
     }
   })
 
@@ -300,12 +265,6 @@ export function registerHandlers(
     } else if (existsSync(getStatusPath())) {
       rmSync(getStatusPath(), { force: true })
     }
-    return { ok: true }
-  })
-
-  orca.panels.handle('job.clearStaged', async () => {
-    rmSync(getStagedMetaPath(), { force: true })
-    rmSync(getStagedJobPath(), { force: true })
     return { ok: true }
   })
 
@@ -349,7 +308,7 @@ export function registerHandlers(
       }
       mkdirSync(paths.backupsDir, { recursive: true })
       writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
-      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord, stagedJob: null })
+      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord })
       return {
         mode: 'inline',
         jobId,
@@ -360,7 +319,7 @@ export function registerHandlers(
     }
 
     const summary = `Import "${inspected.manifest.workspace.displayName}"`
-    const stagedJob = stageJob('import-bundle', summary, {
+    const jobId = await enqueueDetachedJob('import-bundle', summary, {
       bundlePath: input.bundlePath,
       importOptions: {
         targetRepoId: input.targetRepoId,
@@ -370,11 +329,10 @@ export function registerHandlers(
       }
     })
     return {
-      mode: 'staged',
-      jobId: stagedJob.jobId,
-      status: 'staged',
-      stagedJob,
-      message: `Staged import of "${inspected.manifest.workspace.displayName}". Quit Orca, run the command shown, then reopen Orca.`
+      mode: 'detached',
+      jobId,
+      status: 'stopping-orca',
+      message: `Restarting Orca cleanly to import "${inspected.manifest.workspace.displayName}".`
     }
   })
 

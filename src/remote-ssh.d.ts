@@ -17,9 +17,8 @@ export type SshPushResult = {
   ok: true
   sshTarget: string
   bundleSizeBytes: number
-  staged: boolean
-  remoteCommand?: string
-  remoteResult?: ImportBundleResult
+  restartedOrca: boolean
+  remoteResult: ImportBundleResult
 }
 
 export function listTailscalePeers(): TailscalePeer[]

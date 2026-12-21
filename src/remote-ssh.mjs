@@ -109,10 +109,12 @@ find_node() {
       fi
     fi
   done
-  if [ -x "/Applications/Orca.app/Contents/MacOS/Orca" ]; then
-    echo "ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca"
-    return 0
-  fi
+  for app in "/Applications/Orca.app/Contents/MacOS/Orca" "/opt/Orca/orca-ide" "$HOME/.cache/orca/appimage"/*/*/orca-ide; do
+    if [ -x "$app" ] && ELECTRON_RUN_AS_NODE=1 "$app" -e "require('node:sqlite')" >/dev/null 2>&1; then
+      echo "ELECTRON_RUN_AS_NODE=1 $app"
+      return 0
+    fi
+  done
   return 1
 }
 `
@@ -185,7 +187,6 @@ export function pushChatOverSsh(orcaDataDir, options) {
   const localBundle = join(tmpLocalDir, 'chat-bundle.orca-chat.tar.gz')
   const remoteId = randomUUID().slice(0, 8)
   const remoteDir = `/tmp/orca-cm-${remoteId}`
-  let keepRemoteDir = false
 
   try {
     const exported = exportChatBundle(orcaDataDir, {
@@ -240,44 +241,26 @@ ${jobSpec}
 ORCA_JOB_EOF
 cd ${remoteDir}
 eval "$NODE_CMD" -e '
-import { scanOrcaState } from "./migrator.mjs";
 import { runJob } from "./detached-runner.mjs";
-const scan = scanOrcaState();
-if (scan.orcaRunning) {
-  console.log(JSON.stringify({ staged: true, pids: scan.orcaPids }));
-  process.exit(0);
-}
 const result = await runJob("./job.json");
-console.log(JSON.stringify({ staged: false, result }));
+console.log(JSON.stringify({ ok: true, result }));
 '
 `
     const out = runSsh(sshTarget, remoteScript)
     const parsed = JSON.parse(out.trim().split('\n').pop())
-    if (parsed.staged) {
-      keepRemoteDir = true
-      return {
-        ok: true,
-        sshTarget,
-        bundleSizeBytes: exported.sizeBytes,
-        staged: true,
-        remoteCommand: `node ${remoteDir}/detached-runner.mjs ${remoteDir}/job.json`
-      }
-    }
 
     return {
       ok: true,
       sshTarget,
       bundleSizeBytes: exported.sizeBytes,
-      staged: false,
+      restartedOrca: Boolean(parsed.result?.restartedOrca),
       remoteResult: parsed.result
     }
   } finally {
     rmSync(tmpLocalDir, { recursive: true, force: true })
-    if (!keepRemoteDir) {
-      spawnSync('ssh', [...SSH_OPTS, sshTarget, `rm -rf ${remoteDir}`], {
-        stdio: 'ignore',
-        timeout: 10_000
-      })
-    }
+    spawnSync('ssh', [...SSH_OPTS, sshTarget, `rm -rf ${remoteDir}`], {
+      stdio: 'ignore',
+      timeout: 10_000
+    })
   }
 }

@@ -244,9 +244,6 @@ export function exportChatBundle(orcaDataDir, options) {
     Array.isArray(sessionIds) && sessionIds.length > 0
       ? sessionIds
       : ws.sessions.map((s) => s.sessionId)
-  if (chosenIds.length === 0) {
-    throw new Error(`Workspace "${ws.displayName}" has no chat sessions to export.`)
-  }
   const chosenSet = new Set(chosenIds)
 
   const profileDb = new DatabaseSync(paths.profileStateDbPath, { readOnly: true })
@@ -268,15 +265,17 @@ export function exportChatBundle(orcaDataDir, options) {
       : []
     const srcLayout = workspaceSession?.tabGroupLayouts?.[sourceWorktreeId] ?? null
 
-    const tables = listSessionTables(sessionDb)
-    const placeholders = chosenIds.map(() => '?').join(',')
     const tableRows = {}
-    for (const t of tables) {
-      const rows = sessionDb
-        .prepare(`SELECT * FROM "${t.name}" WHERE session_id IN (${placeholders})`)
-        .all(...chosenIds)
-      if (rows.length > 0) {
-        tableRows[t.name] = rows.map(encodeRowValues)
+    if (chosenIds.length > 0) {
+      const tables = listSessionTables(sessionDb)
+      const placeholders = chosenIds.map(() => '?').join(',')
+      for (const t of tables) {
+        const rows = sessionDb
+          .prepare(`SELECT * FROM "${t.name}" WHERE session_id IN (${placeholders})`)
+          .all(...chosenIds)
+        if (rows.length > 0) {
+          tableRows[t.name] = rows.map(encodeRowValues)
+        }
       }
     }
 
