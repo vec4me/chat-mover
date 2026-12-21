@@ -712,7 +712,7 @@ export default function Panel() {
                   )
                }
             >
-               <Tab value="move" label="Move Local" icon="next">
+               <Tab value="move" label="Move" icon="next">
                   <Stack gap="md">
                      <Stack gap="xs">
                         <Input
@@ -1118,14 +1118,14 @@ export default function Panel() {
                   </Stack>
                </Tab>
 
-               <Tab value="transfer" label="Cross-Computer" icon="cloud">
+               <Tab value="transfer" label="Transfer" icon="cloud">
                   <Stack gap="md">
                      <Card
                         title="Direct Transfer via SSH / Tailscale"
                         description={
                            currentWs
                               ? `Selected chat: "${currentWs.displayName}"`
-                              : "Select a source chat on the Move Local tab first"
+                              : "Select a source chat on the Move tab first"
                         }
                      >
                         <Stack gap="sm">
@@ -1306,7 +1306,7 @@ export default function Panel() {
                               </Text>
                            ) : (
                               <Text size="xs" muted>
-                                 Select a chat on Move Local first.
+                                 Select a chat on the Move tab first.
                               </Text>
                            )}
                            <Field label="Output path (optional)">
