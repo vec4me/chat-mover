@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -38,6 +39,64 @@ function getRunnerScriptPath(): string {
   return fileURLToPath(new URL('./detached-runner.mjs', import.meta.url))
 }
 
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+function launchRunnerProcess(runnerPath: string, jobPath: string): void {
+  if (process.platform === 'darwin' && typeof process.getuid === 'function') {
+    try {
+      const uid = process.getuid()
+      const label = `local.chat-mover.runner.${randomUUID().slice(0, 8)}`
+      const plistPath = join(tmpdir(), `${label}.plist`)
+      const jobObj = JSON.parse(readFileSync(jobPath, 'utf8'))
+      jobObj.launchdSelfLabel = label
+      jobObj.launchdSelfPlist = plistPath
+      writeFileSync(jobPath, JSON.stringify(jobObj, null, 2))
+
+      const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${escapeXml(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXml(process.execPath)}</string>
+    <string>${escapeXml(runnerPath)}</string>
+    <string>${escapeXml(jobPath)}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ELECTRON_RUN_AS_NODE</key><string>1</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+`
+      writeFileSync(plistPath, plist)
+      execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'ignore' })
+      return
+    } catch {
+      // Fallback to standard detached spawn below
+    }
+  }
+
+  const child = spawn(process.execPath, [runnerPath, jobPath], {
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1'
+    }
+  })
+  child.unref()
+}
+
 export function registerHandlers(
   orca: OrcaWorkerApi,
   options: {
@@ -66,16 +125,7 @@ export function registerHandlers(
       options.spawnDetached(jobPath)
       return
     }
-    const runnerPath = getRunnerScriptPath()
-    const child = spawn(process.execPath, [runnerPath, jobPath], {
-      detached: true,
-      stdio: 'ignore',
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1'
-      }
-    })
-    child.unref()
+    launchRunnerProcess(getRunnerScriptPath(), jobPath)
   }
 
   orca.panels.handle('state.scan', async () => {

@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { importChatBundle } from './bundle.mjs'
@@ -22,27 +22,18 @@ function writeStatus(statusPath, payload) {
   writeFileSync(statusPath, JSON.stringify({ ...payload, updatedAt: Date.now() }, null, 2))
 }
 
-function isLaunchAgentLoaded(label) {
-  if (process.platform !== 'darwin') return false
+function getLaunchAgentInfo(label) {
+  if (process.platform !== 'darwin') return { loaded: false, pid: null }
   try {
-    execFileSync('launchctl', ['list', label], { stdio: 'ignore' })
-    return true
+    const out = execFileSync('launchctl', ['list', label], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    const m = /"PID"\s*=\s*(\d+)/.exec(out)
+    return { loaded: true, pid: m ? Number(m[1]) : null }
   } catch {
-    return false
+    return { loaded: false, pid: null }
   }
-}
-
-function bootoutLaunchAgent(label, plistPath) {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : null
-  if (uid !== null) {
-    const res = spawnSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore' })
-    if (res.status === 0) return true
-  }
-  if (existsSync(plistPath)) {
-    const res = spawnSync('launchctl', ['unload', plistPath], { stdio: 'ignore' })
-    if (res.status === 0) return true
-  }
-  return false
 }
 
 function bootstrapLaunchAgent(plistPath) {
@@ -56,6 +47,18 @@ function bootstrapLaunchAgent(plistPath) {
     if (res.status === 0) return true
   }
   return false
+}
+
+function startOrKickstartLaunchAgent(label, plistPath) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null
+  const info = getLaunchAgentInfo(label)
+  if (info.loaded && uid !== null) {
+    const res = spawnSync('launchctl', ['kickstart', `gui/${uid}/${label}`], { stdio: 'ignore' })
+    if (res.status === 0) return true
+    const res2 = spawnSync('launchctl', ['start', label], { stdio: 'ignore' })
+    return res2.status === 0
+  }
+  return bootstrapLaunchAgent(plistPath)
 }
 
 function isLiveDefaultDataDir(dataDir) {
@@ -92,18 +95,25 @@ async function stopOrcaCleanly(paths, options = {}) {
     return { hadLaunchAgent: false, plistPath, linuxService: null }
   }
 
-  const hadLaunchAgent = isLaunchAgentLoaded(label)
+  const agentInfo = getLaunchAgentInfo(label)
+  const hadLaunchAgent = agentInfo.loaded
   const linuxService = detectLinuxUserOrcaService()
 
-  if (hadLaunchAgent) {
-    bootoutLaunchAgent(label, plistPath)
+  // Signal the serve --supervise parent directly so it cleanly stops Orca and exits 0
+  // (avoiding launchctl bootout blocking 90s on persistent terminal daemon processes).
+  if (hadLaunchAgent && agentInfo.pid && isProcessAlive(agentInfo.pid)) {
+    try {
+      process.kill(agentInfo.pid, 'SIGTERM')
+    } catch {
+      // ignore
+    }
   }
   if (linuxService) {
     spawnSync('systemctl', ['--user', 'stop', linuxService], { stdio: 'ignore' })
   }
 
   let running = detectRunningOrca(paths)
-  if (running.running && process.platform === 'darwin') {
+  if (!hadLaunchAgent && running.running && process.platform === 'darwin') {
     spawnSync('osascript', ['-e', 'tell application "Orca" to quit'], { stdio: 'ignore' })
   } else if (running.running && process.platform === 'linux') {
     for (const pid of running.pids) {
@@ -117,17 +127,18 @@ async function stopOrcaCleanly(paths, options = {}) {
     }
   }
 
-  const gracefulDeadline = Date.now() + 12_000
+  const gracefulDeadline = Date.now() + 15_000
   while (Date.now() < gracefulDeadline) {
     running = detectRunningOrca(paths)
-    if (!running.running) {
+    const supervisorAlive = agentInfo.pid ? isProcessAlive(agentInfo.pid) : false
+    if (!running.running && !supervisorAlive) {
       await sleep(400)
       return { hadLaunchAgent, plistPath, linuxService }
     }
-    await sleep(300)
+    await sleep(250)
   }
 
-  // Send SIGTERM to remaining Orca PIDs
+  // Fallback: SIGTERM remaining Orca PIDs if still alive
   for (const pid of running.pids) {
     if (isProcessAlive(pid)) {
       try {
@@ -141,11 +152,12 @@ async function stopOrcaCleanly(paths, options = {}) {
   const termDeadline = Date.now() + 10_000
   while (Date.now() < termDeadline) {
     running = detectRunningOrca(paths)
-    if (!running.running) {
+    const supervisorAlive = agentInfo.pid ? isProcessAlive(agentInfo.pid) : false
+    if (!running.running && !supervisorAlive) {
       await sleep(400)
       return { hadLaunchAgent, plistPath, linuxService }
     }
-    await sleep(300)
+    await sleep(250)
   }
 
   throw new Error(
@@ -154,10 +166,11 @@ async function stopOrcaCleanly(paths, options = {}) {
 }
 
 async function relaunchOrca({ hadLaunchAgent, plistPath, linuxService, appPath, paths }) {
+  const label = 'com.stablyai.orca.serve'
   if (hadLaunchAgent) {
-    bootstrapLaunchAgent(plistPath)
-    // Give the supervised service up to 5s to acquire the profile lock before activating the window
-    const deadline = Date.now() + 5_000
+    startOrKickstartLaunchAgent(label, plistPath)
+    // Give the supervised service up to 8s to acquire the profile lock before activating the window
+    const deadline = Date.now() + 8_000
     while (Date.now() < deadline) {
       if (paths && detectRunningOrca(paths).running) break
       await sleep(250)
@@ -268,6 +281,22 @@ export async function runJob(jobPath) {
       error: err instanceof Error ? err.message : String(err)
     })
     throw err
+  } finally {
+    if (job.launchdSelfPlist && existsSync(job.launchdSelfPlist)) {
+      try {
+        rmSync(job.launchdSelfPlist, { force: true })
+      } catch {
+        // ignore
+      }
+    }
+    if (job.launchdSelfLabel && process.platform === 'darwin') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null
+      if (uid !== null) {
+        spawnSync('launchctl', ['bootout', `gui/${uid}/${job.launchdSelfLabel}`], {
+          stdio: 'ignore'
+        })
+      }
+    }
   }
 }
 
