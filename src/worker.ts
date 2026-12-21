@@ -11,7 +11,9 @@ import {
   listLocalBundleFiles
 } from './bundle.mjs'
 import {
+  applyBatchMovePlan,
   applyMovePlan,
+  previewBatchMove,
   previewMove,
   resolveOrcaPaths,
   restoreBackup,
@@ -145,6 +147,72 @@ export function registerHandlers(
       jobId,
       status: 'stopping-orca',
       message: `Restarting Orca to safely apply: ${plan.summary}. A full backup will be saved first.`
+    }
+  })
+
+  orca.panels.handle('move.previewBatch', async ({ requests }) => {
+    const batch = previewBatchMove(getDataDir(), requests as MoveRequest[])
+    return { batch }
+  })
+
+  orca.panels.handle('move.executeBatch', async ({ requests, restartOrca = true }) => {
+    const dataDir = getDataDir()
+    const state = scanOrcaState(dataDir)
+    const batch = previewBatchMove(dataDir, requests as MoveRequest[])
+    const jobId = randomUUID()
+    const paths = resolveOrcaPaths(dataDir)
+    const statusPath = getStatusPath()
+
+    if (!state.orcaRunning) {
+      const result = applyBatchMovePlan(dataDir, requests as MoveRequest[])
+      const nextState = scanOrcaState(dataDir)
+      const jobRecord: LastJobStatus = {
+        jobId,
+        action: 'batch-move',
+        status: 'completed',
+        step: 'done',
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
+        result
+      }
+      mkdirSync(paths.backupsDir, { recursive: true })
+      writeFileSync(statusPath, JSON.stringify(jobRecord, null, 2))
+      orca.panels.post('state.updated', { state: nextState, lastJob: jobRecord })
+      return {
+        mode: 'inline',
+        jobId,
+        status: 'completed',
+        message: `${batch.summary} completed cleanly (backup ${result.backupId}).`,
+        result
+      }
+    }
+
+    mkdirSync(paths.backupsDir, { recursive: true })
+    const jobPath = join(paths.backupsDir, `pending-batch-${jobId}.json`)
+    writeFileSync(
+      jobPath,
+      JSON.stringify(
+        {
+          jobId,
+          action: 'batch-move',
+          orcaDataDir: paths.dataDir,
+          statusPath,
+          requests,
+          restartOrca,
+          appPath: '/Applications/Orca.app'
+        },
+        null,
+        2
+      )
+    )
+    orca.log(`Launching detached Chat Mover batch job ${jobId}: ${batch.summary}`)
+    spawnDetachedRunner(jobPath)
+
+    return {
+      mode: 'detached',
+      jobId,
+      status: 'stopping-orca',
+      message: `Restarting Orca to safely apply: ${batch.summary}. A single backup will be saved first.`
     }
   })
 

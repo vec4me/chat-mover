@@ -608,6 +608,78 @@ export function previewMove(orcaDataDir, request) {
   }
 }
 
+function advanceRawSessionLocations(raw, plan, now) {
+  const sidSet = new Set(plan.sessionIds)
+  for (const row of raw.sessionRows) {
+    if (!sidSet.has(row.session_id)) continue
+    try {
+      const rec = JSON.parse(row.record_json)
+      rec.location = {
+        ...(rec.location ?? { executionHostId: plan.targetHostId, wslDistro: null }),
+        workspaceId: plan.targetWorktreeId,
+        workspaceKind: rec.location?.workspaceKind ?? 'git-worktree'
+      }
+      rec.updatedAt = now
+      row.record_json = JSON.stringify(rec)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function computeBatchMovePlan(raw, requests, now = Date.now()) {
+  if (!Array.isArray(requests) || requests.length === 0) {
+    throw new Error('Select at least one chat to move.')
+  }
+  const plans = []
+  const warnings = []
+  const dbOperations = []
+  const seenWarnings = new Set()
+
+  for (const req of requests) {
+    const plan = computeMovePlan(raw, req)
+    plans.push(plan)
+    rewriteWorktreeReferencesInDomains(raw, plan, now)
+    advanceRawSessionLocations(raw, plan, now)
+    for (const w of plan.warnings) {
+      if (!seenWarnings.has(w)) {
+        seenWarnings.add(w)
+        warnings.push(w)
+      }
+    }
+    dbOperations.push(...plan.dbOperations)
+  }
+
+  const totalSessions = plans.reduce((acc, p) => acc + p.sessionIds.length, 0)
+  const targetNames = [...new Set(plans.map((p) => p.targetRepoName))]
+  const summary =
+    plans.length === 1
+      ? plans[0].summary
+      : `Move ${plans.length} chats (${totalSessions} session(s)) -> ${targetNames.join(', ')}`
+
+  return {
+    plans,
+    totalChats: plans.length,
+    totalSessions,
+    warnings,
+    dbOperations,
+    summary
+  }
+}
+
+export function previewBatchMove(orcaDataDir, requests) {
+  const paths = resolveOrcaPaths(orcaDataDir)
+  const profileDb = new DatabaseSync(paths.profileStateDbPath, { readOnly: true })
+  const sessionDb = new DatabaseSync(paths.agentSessionDbPath, { readOnly: true })
+  try {
+    const raw = readAllStateFromDbs(profileDb, sessionDb)
+    return computeBatchMovePlan(raw, requests)
+  } finally {
+    profileDb.close()
+    sessionDb.close()
+  }
+}
+
 function copySqliteWithSidecars(srcDbPath, destDir, baseName) {
   mkdirSync(destDir, { recursive: true })
   for (const suffix of ['', '-wal', '-shm']) {
@@ -985,12 +1057,7 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
   }
 }
 
-/**
- * Applies a move plan atomically across profile-state.db and agent-session-domain.db,
- * taking a full backup first and verifying every hash & revision invariant before commit.
- * Caller must ensure Orca is not actively holding/writing these DBs in memory!
- */
-export function applyMovePlan(orcaDataDir, request, options = {}) {
+export function applyBatchMovePlan(orcaDataDir, requests, options = {}) {
   const paths = resolveOrcaPaths(orcaDataDir)
   const allowWhileRunning = options.allowWhileRunning === true
   if (!allowWhileRunning) {
@@ -1001,17 +1068,18 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
       )
     }
   }
+  if (!Array.isArray(requests) || requests.length === 0) {
+    throw new Error('Select at least one chat to move.')
+  }
 
   const now = Date.now()
   const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
   const backupId = `${stamp}_${randomUUID().slice(0, 8)}`
   const backupDir = join(paths.backupsDir, backupId)
 
-  // Step 1: Take byte-for-byte backup of both databases + WAL/SHM before opening RW
   copySqliteWithSidecars(paths.profileStateDbPath, backupDir, 'profile-state.db')
   copySqliteWithSidecars(paths.agentSessionDbPath, backupDir, 'agent-session-domain.db')
 
-  let plan
   const profileDb = new DatabaseSync(paths.profileStateDbPath)
   const sessionDb = new DatabaseSync(paths.agentSessionDbPath)
 
@@ -1023,12 +1091,10 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
     sessionDb.exec('BEGIN IMMEDIATE')
 
     const raw = readAllStateFromDbs(profileDb, sessionDb)
-    plan = computeMovePlan(raw, request)
+    const batch = computeBatchMovePlan(raw, requests, now)
 
     const currentRev = getProfileRevision(profileDb)
     const nextRev = currentRev + 1
-
-    rewriteWorktreeReferencesInDomains(raw, plan, now)
 
     writeDomain(profileDb, 'worktreeMeta', raw.worktreeMeta, nextRev, now)
     writeDomain(profileDb, 'worktreeIdentityAliases', raw.worktreeIdentityAliases, nextRev, now)
@@ -1048,10 +1114,8 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
     writeDomain(profileDb, 'ui', raw.ui, nextRev, now)
     setProfileRevision(profileDb, nextRev)
 
-    // Verify all profile-state hashes & revisions BEFORE commit
     verifyProfileStateDb(profileDb)
 
-    // Update agent-session-domain.db
     const updateRecord = sessionDb.prepare(
       `UPDATE agent_session_records SET record_json = ? WHERE session_id = ?`
     )
@@ -1059,7 +1123,17 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
       `UPDATE journal_chat_state SET workspace_id = ? WHERE session_id = ?`
     )
 
-    for (const sid of plan.sessionIds) {
+    const finalTargetBySession = new Map()
+    for (const plan of batch.plans) {
+      for (const sid of plan.sessionIds) {
+        finalTargetBySession.set(sid, {
+          targetWorktreeId: plan.targetWorktreeId,
+          targetHostId: plan.targetHostId
+        })
+      }
+    }
+
+    for (const [sid, dest] of finalTargetBySession.entries()) {
       const row = sessionDb
         .prepare(`SELECT record_json FROM agent_session_records WHERE session_id = ?`)
         .get(sid)
@@ -1068,43 +1142,44 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
       }
       const rec = JSON.parse(row.record_json)
       rec.location = {
-        ...(rec.location ?? { executionHostId: plan.targetHostId, wslDistro: null }),
-        workspaceId: plan.targetWorktreeId,
+        ...(rec.location ?? { executionHostId: dest.targetHostId, wslDistro: null }),
+        workspaceId: dest.targetWorktreeId,
         workspaceKind: rec.location?.workspaceKind ?? 'git-worktree'
       }
       rec.updatedAt = now
       updateRecord.run(JSON.stringify(rec), sid)
-      updateChatState.run(plan.targetWorktreeId, sid)
+      updateChatState.run(dest.targetWorktreeId, sid)
     }
 
-    // Verify session records updated cleanly
-    for (const sid of plan.sessionIds) {
+    for (const [sid, dest] of finalTargetBySession.entries()) {
       const checkRec = sessionDb
         .prepare(
           `SELECT json_extract(record_json, '$.location.workspaceId') AS wid FROM agent_session_records WHERE session_id = ?`
         )
         .get(sid)
-      if (checkRec?.wid !== plan.targetWorktreeId) {
+      if (checkRec?.wid !== dest.targetWorktreeId) {
         throw new Error(`Post-write verification failed on agent_session_records for ${sid}`)
       }
       const checkState = sessionDb
         .prepare(`SELECT workspace_id FROM journal_chat_state WHERE session_id = ?`)
         .get(sid)
-      if (checkState && checkState.workspace_id !== plan.targetWorktreeId) {
+      if (checkState && checkState.workspace_id !== dest.targetWorktreeId) {
         throw new Error(`Post-write verification failed on journal_chat_state for ${sid}`)
       }
     }
 
+    const firstPlan = batch.plans[0]
+    const lastPlan = batch.plans[batch.plans.length - 1]
     writeFileSync(
       join(backupDir, 'manifest.json'),
       JSON.stringify(
         {
           backupId,
           createdAt: now,
-          summary: plan.summary,
-          sourceWorktreeId: plan.sourceWorktreeId,
-          targetWorktreeId: plan.targetWorktreeId,
-          sessionIds: plan.sessionIds
+          summary: batch.summary,
+          sourceWorktreeId: firstPlan.sourceWorktreeId,
+          targetWorktreeId: lastPlan.targetWorktreeId,
+          sessionIds: [...finalTargetBySession.keys()]
         },
         null,
         2
@@ -1125,7 +1200,7 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
       ok: true,
       backupId,
       backupDir,
-      plan
+      batch
     }
   } catch (err) {
     try {
@@ -1140,12 +1215,11 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
     }
     profileDb.close()
     sessionDb.close()
-    // Restore original snapshot if any partial mutation occurred
     try {
       restoreSqliteWithSidecars(backupDir, paths.profileStateDbPath, 'profile-state.db')
       restoreSqliteWithSidecars(backupDir, paths.agentSessionDbPath, 'agent-session-domain.db')
     } catch {
-      // ignore restore failure, rethrow primary error
+      // ignore restore failure
     }
     throw err
   } finally {
@@ -1159,6 +1233,21 @@ export function applyMovePlan(orcaDataDir, request, options = {}) {
     } catch {
       // ignore
     }
+  }
+}
+
+/**
+ * Applies a single move plan atomically across profile-state.db and agent-session-domain.db,
+ * taking a full backup first and verifying every hash & revision invariant before commit.
+ * Caller must ensure Orca is not actively holding/writing these DBs in memory!
+ */
+export function applyMovePlan(orcaDataDir, request, options = {}) {
+  const res = applyBatchMovePlan(orcaDataDir, [request], options)
+  return {
+    ok: true,
+    backupId: res.backupId,
+    backupDir: res.backupDir,
+    plan: res.batch.plans[0]
   }
 }
 

@@ -11,7 +11,9 @@ import {
 } from './bundle.mjs'
 import { runJob } from './detached-runner.mjs'
 import {
+  applyBatchMovePlan,
   applyMovePlan,
+  previewBatchMove,
   previewMove,
   restoreBackup,
   scanOrcaState
@@ -551,5 +553,38 @@ test('exports and imports portable chat bundle across separate Orca environments
     rmSync(source.dir, { recursive: true, force: true })
     rmSync(dest.dir, { recursive: true, force: true })
     rmSync(bundleDir, { recursive: true, force: true })
+  }
+})
+
+test('batch moves multiple chats in one atomic transaction and one backup', () => {
+  const { dir, wtMainA, wtSubA } = createSyntheticOrcaEnv({ liveOrca: false })
+  try {
+    const requests = [
+      { mode: 'workspace' as const, sourceWorktreeId: wtSubA, targetRepoId: 'repo-b' },
+      { mode: 'workspace' as const, sourceWorktreeId: wtMainA, targetRepoId: 'repo-b' }
+    ]
+    const preview = previewBatchMove(dir, requests)
+    assert.equal(preview.totalChats, 2)
+    assert.equal(preview.totalSessions, 2)
+
+    const res = applyBatchMovePlan(dir, requests)
+    assert.equal(res.ok, true)
+    assert.equal(res.batch.plans.length, 2)
+
+    const after = scanOrcaState(dir)
+    const repoBChats = after.workspaces.filter((w) => w.repoId === 'repo-b')
+    assert.equal(repoBChats.length, 2)
+    assert.equal(
+      repoBChats.reduce((acc, w) => acc + w.sessions.length, 0),
+      2
+    )
+    assert.equal(after.workspaces.some((w) => w.worktreeId === wtSubA), false)
+
+    // Verify source main workspace still intact with 0 sessions
+    const srcMain = after.workspaces.find((w) => w.worktreeId === wtMainA)
+    assert.ok(srcMain)
+    assert.equal(srcMain.sessions.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

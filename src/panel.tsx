@@ -5,6 +5,7 @@ import {
   Button,
   Callout,
   Card,
+  Checkbox,
   Collapsible,
   derived,
   EmptyState,
@@ -31,7 +32,14 @@ import {
   type PanelContext
 } from 'orca'
 import type { ChatBundleManifest, LocalBundleFile } from './bundle.mjs'
-import type { MovePlan, OrcaScanResult, ProjectSummary, WorkspaceSummary } from './migrator.mjs'
+import type {
+  BatchMovePlan,
+  MovePlan,
+  MoveRequest,
+  OrcaScanResult,
+  ProjectSummary,
+  WorkspaceSummary
+} from './migrator.mjs'
 import type { LastJobStatus } from './protocol'
 import type { RemoteScanResult, TailscalePeer } from './remote-ssh.mjs'
 
@@ -46,6 +54,8 @@ const searchAtom = atom<string>('search', '', { persist: 'plugin' })
 const showHiddenProjectsAtom = atom<boolean>('showHiddenProjects', false, { persist: 'plugin' })
 
 // Local move state
+const multiSelectAtom = atom<boolean>('multiSelect', false, { persist: 'plugin' })
+const selectedWorktreeIdsAtom = atom<string[]>([])
 const selectedWorktreeIdAtom = atom<string | null>(null)
 const selectedSessionModeAtom = atom<string>('__workspace__')
 const targetRepoIdAtom = atom<string>('')
@@ -55,6 +65,7 @@ const confirmMoveAtom = atom<boolean>(false)
 const confirmRestoreIdAtom = atom<string | null>(null)
 
 const previewPlanAtom = atom<MovePlan | null>(null)
+const previewBatchAtom = atom<BatchMovePlan | null>(null)
 const previewErrorAtom = atom<string | null>(null)
 const previewLoadingAtom = atom<boolean>(false)
 const noticeMessageAtom = atom<string | null>(null)
@@ -124,6 +135,11 @@ function syncDefaultsAfterScan(scan: OrcaScanResult): void {
     : (workspaces.find((w) => w.sessions.length > 0) ?? workspaces[0] ?? null)
 
   set(selectedWorktreeIdAtom, chosenWs ? chosenWs.worktreeId : null)
+  const validIds = new Set(scan.workspaces.map((w) => w.worktreeId))
+  set(
+    selectedWorktreeIdsAtom,
+    read(selectedWorktreeIdsAtom).filter((id) => validIds.has(id))
+  )
   set(selectedSessionModeAtom, '__workspace__')
   set(customNameAtom, chosenWs ? chosenWs.displayName : '')
 
@@ -172,7 +188,42 @@ function buildMoveRequest() {
   }
 }
 
+function buildBatchMoveRequests(): MoveRequest[] {
+  const targetRepoId = read(targetRepoIdAtom)
+  const targetWt = read(targetWorktreeIdAtom)
+  const selectedIds = read(selectedWorktreeIdsAtom)
+  if (!targetRepoId || selectedIds.length === 0) return []
+  return selectedIds.map((wid) =>
+    targetWt && targetWt !== '__new__'
+      ? { mode: 'sessions' as const, sourceWorktreeId: wid, targetRepoId, targetWorktreeId: targetWt }
+      : { mode: 'workspace' as const, sourceWorktreeId: wid, targetRepoId }
+  )
+}
+
 async function refreshPreview(): Promise<void> {
+  if (read(multiSelectAtom)) {
+    set(previewPlanAtom, null)
+    const reqs = buildBatchMoveRequests()
+    if (reqs.length === 0) {
+      set(previewBatchAtom, null)
+      set(previewErrorAtom, 'Select one or more chats above to move.')
+      return
+    }
+    set(previewLoadingAtom, true)
+    set(previewErrorAtom, null)
+    try {
+      const res = await plugin.request('move.previewBatch', { requests: reqs })
+      set(previewBatchAtom, res.batch)
+    } catch (err) {
+      set(previewBatchAtom, null)
+      set(previewErrorAtom, err instanceof Error ? err.message : String(err))
+    } finally {
+      set(previewLoadingAtom, false)
+    }
+    return
+  }
+
+  set(previewBatchAtom, null)
   const req = buildMoveRequest()
   if (!req) {
     set(previewPlanAtom, null)
@@ -263,6 +314,27 @@ function selectTargetProject(repoId: string): void {
 }
 
 async function executeMove(): Promise<void> {
+  if (read(multiSelectAtom)) {
+    const reqs = buildBatchMoveRequests()
+    if (reqs.length === 0) return
+    set(busyActionAtom, `Moving ${reqs.length} chats...`)
+    set(errorAtom, null)
+    set(noticeMessageAtom, null)
+    try {
+      const res = await plugin.request('move.executeBatch', { requests: reqs, restartOrca: true })
+      set(confirmMoveAtom, false)
+      set(noticeMessageAtom, res.message)
+      if (res.mode === 'inline') {
+        await refreshState()
+      }
+    } catch (err) {
+      set(errorAtom, err instanceof Error ? err.message : String(err))
+    } finally {
+      set(busyActionAtom, null)
+    }
+    return
+  }
+
   const req = buildMoveRequest()
   if (!req) return
   set(busyActionAtom, 'Moving chat...')
@@ -280,6 +352,19 @@ async function executeMove(): Promise<void> {
   } finally {
     set(busyActionAtom, null)
   }
+}
+
+function toggleWorktreeChecked(worktreeId: string, checked: boolean): void {
+  const prev = read(selectedWorktreeIdsAtom)
+  const next = checked
+    ? prev.includes(worktreeId)
+      ? prev
+      : [...prev, worktreeId]
+    : prev.filter((id) => id !== worktreeId)
+  set(selectedWorktreeIdsAtom, next)
+  set(confirmMoveAtom, false)
+  set(noticeMessageAtom, null)
+  void refreshPreview()
 }
 
 async function executeRestore(backupId: string): Promise<void> {
@@ -442,6 +527,9 @@ function formatLastJobText(lastJob: LastJobStatus): string {
   if (lastJob.result && 'plan' in lastJob.result) {
     return `${lastJob.result.plan.summary} (backup: ${lastJob.result.backupId})`
   }
+  if (lastJob.result && 'batch' in lastJob.result) {
+    return `${lastJob.result.batch.summary} (backup: ${lastJob.result.backupId})`
+  }
   if (lastJob.result && 'importedSessionIds' in lastJob.result) {
     return `Imported "${lastJob.result.displayName}" -> "${lastJob.result.targetRepoName}" (backup: ${lastJob.result.backupId})`
   }
@@ -461,12 +549,15 @@ export default function Panel() {
 
   const workspaces = read(filteredWorkspaces)
   const projects = read(visibleProjects)
+  const multiSelect = read(multiSelectAtom)
+  const selectedIds = read(selectedWorktreeIdsAtom)
   const currentWs = read(selectedWorkspace)
   const targetRepoId = read(targetRepoIdAtom)
   const targetRepo = projects.find((p) => p.id === targetRepoId) ?? null
   const sessionMode = read(selectedSessionModeAtom)
   const targetWt = read(targetWorktreeIdAtom)
   const plan = read(previewPlanAtom)
+  const batchPlan = read(previewBatchAtom)
   const previewErr = read(previewErrorAtom)
   const previewLoading = read(previewLoadingAtom)
   const confirmMove = read(confirmMoveAtom)
@@ -585,15 +676,29 @@ export default function Panel() {
                   value={search}
                   onChange={(v) => set(searchAtom, v)}
                 />
-                <Switch
-                  label="Show hidden projects"
-                  checked={showHidden}
-                  onChange={(v) => {
-                    set(showHiddenProjectsAtom, v)
-                    if (scan) syncDefaultsAfterScan(scan)
-                    void refreshPreview()
-                  }}
-                />
+                <Row justify="between" align="center" wrap>
+                  <Switch
+                    label="Show hidden projects"
+                    checked={showHidden}
+                    onChange={(v) => {
+                      set(showHiddenProjectsAtom, v)
+                      if (scan) syncDefaultsAfterScan(scan)
+                      void refreshPreview()
+                    }}
+                  />
+                  <Switch
+                    label="Select multiple"
+                    checked={multiSelect}
+                    onChange={(v) => {
+                      set(multiSelectAtom, v)
+                      if (v && selectedIds.length === 0 && currentWs) {
+                        set(selectedWorktreeIdsAtom, [currentWs.worktreeId])
+                      }
+                      set(confirmMoveAtom, false)
+                      void refreshPreview()
+                    }}
+                  />
+                </Row>
               </Stack>
 
               {workspaces.length === 0 ? (
@@ -604,40 +709,105 @@ export default function Panel() {
                 />
               ) : (
                 <Card
-                  title="1. Source Chat"
+                  title={multiSelect ? `1. Source Chats (${selectedIds.length} selected)` : '1. Source Chat'}
                   description={`${workspaces.length} workspace(s) across ${projects.length} project(s)`}
                 >
-                  <Box maxHeight={220} scroll="y">
-                    <List label="Chats and workspaces">
-                      {workspaces.map((ws) => {
-                        const count = ws.sessions.length
-                        const desc = `${ws.repoName} · ${count} chat${count === 1 ? '' : 's'}${
-                          ws.isMainWorktree ? ' · main workspace' : ''
-                        }${ws.isLive ? ' · live' : ''}`
-                        return (
-                          <ListItem
-                            key={ws.worktreeId}
-                            title={ws.displayName}
-                            description={desc}
-                            icon={ws.repoKind === 'git' ? 'branch' : 'agent'}
-                            current={currentWs?.worktreeId === ws.worktreeId}
-                            onPress={() => selectWorkspace(ws)}
+                  <Stack gap="xs">
+                    {multiSelect ? (
+                      <Row gap="xs" justify="between" align="center">
+                        <Row gap="xs">
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onPress={() => {
+                              set(
+                                selectedWorktreeIdsAtom,
+                                workspaces.map((w) => w.worktreeId)
+                              )
+                              set(confirmMoveAtom, false)
+                              void refreshPreview()
+                            }}
                           >
-                            {ws.lastActivityAt > 0 ? (
-                              <RelativeTime at={ws.lastActivityAt} muted />
-                            ) : null}
-                          </ListItem>
-                        )
-                      })}
-                    </List>
-                  </Box>
+                            Select all ({workspaces.length})
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={selectedIds.length === 0}
+                            onPress={() => {
+                              set(selectedWorktreeIdsAtom, [])
+                              set(confirmMoveAtom, false)
+                              void refreshPreview()
+                            }}
+                          >
+                            Clear
+                          </Button>
+                        </Row>
+                        <Badge tone={selectedIds.length > 0 ? 'accent' : 'neutral'}>
+                          {selectedIds.length} selected
+                        </Badge>
+                      </Row>
+                    ) : null}
+
+                    <Box maxHeight={220} scroll="y">
+                      {multiSelect ? (
+                        <Stack gap="xs">
+                          {workspaces.map((ws) => {
+                            const count = ws.sessions.length
+                            const desc = `${ws.repoName} · ${count} chat${count === 1 ? '' : 's'}${
+                              ws.isMainWorktree ? ' · main workspace' : ''
+                            }${ws.isLive ? ' · live' : ''}`
+                            return (
+                              <Checkbox
+                                key={ws.worktreeId}
+                                label={ws.displayName}
+                                description={desc}
+                                checked={selectedIds.includes(ws.worktreeId)}
+                                onChange={(checked) => toggleWorktreeChecked(ws.worktreeId, checked)}
+                              />
+                            )
+                          })}
+                        </Stack>
+                      ) : (
+                        <List label="Chats and workspaces">
+                          {workspaces.map((ws) => {
+                            const count = ws.sessions.length
+                            const desc = `${ws.repoName} · ${count} chat${count === 1 ? '' : 's'}${
+                              ws.isMainWorktree ? ' · main workspace' : ''
+                            }${ws.isLive ? ' · live' : ''}`
+                            return (
+                              <ListItem
+                                key={ws.worktreeId}
+                                title={ws.displayName}
+                                description={desc}
+                                icon={ws.repoKind === 'git' ? 'branch' : 'agent'}
+                                current={currentWs?.worktreeId === ws.worktreeId}
+                                onPress={() => selectWorkspace(ws)}
+                              >
+                                {ws.lastActivityAt > 0 ? (
+                                  <RelativeTime at={ws.lastActivityAt} muted />
+                                ) : null}
+                              </ListItem>
+                            )
+                          })}
+                        </List>
+                      )}
+                    </Box>
+                  </Stack>
                 </Card>
               )}
 
-              {currentWs ? (
-                <Card title="2. Target Project" description={`From: ${currentWs.repoName}`}>
+              {multiSelect || currentWs ? (
+                <Card
+                  title="2. Target Project"
+                  description={
+                    multiSelect
+                      ? `Moving ${selectedIds.length} selected chat(s)`
+                      : `From: ${currentWs?.repoName ?? ''}`
+                  }
+                >
                   <Stack gap="sm">
-                    {currentWs.sessions.length > 1 ? (
+                    {!multiSelect && currentWs && currentWs.sessions.length > 1 ? (
                       <Field label="What to move">
                         <Select
                           label="What to move"
@@ -677,15 +847,17 @@ export default function Panel() {
                           value: p.id,
                           label: `${p.displayName} (${p.kind}${p.hidden ? ', hidden' : ''})`,
                           disabled:
-                            p.id === currentWs.repoId &&
-                            !currentWs.isMainWorktree &&
+                            !multiSelect &&
+                            Boolean(currentWs) &&
+                            p.id === currentWs!.repoId &&
+                            !currentWs!.isMainWorktree &&
                             sessionMode === '__workspace__'
                         }))}
                         onChange={selectTargetProject}
                       />
                     </Field>
 
-                    {targetRepo && (targetRepo.kind === 'git' || sessionMode !== '__workspace__') ? (
+                    {targetRepo && (targetRepo.kind === 'git' || (!multiSelect && sessionMode !== '__workspace__')) ? (
                       <Field label="Target workspace in project">
                         <Select
                           label="Target workspace"
@@ -709,7 +881,7 @@ export default function Panel() {
                       </Field>
                     ) : null}
 
-                    {(!targetRepo || targetRepo.kind === 'folder') && targetWt === '__new__' ? (
+                    {!multiSelect && (!targetRepo || targetRepo.kind === 'folder') && targetWt === '__new__' ? (
                       <Field label="Chat display name">
                         <Input
                           label="Chat display name"
@@ -747,27 +919,40 @@ export default function Panel() {
                 </Callout>
               ) : null}
 
-              {plan && !previewErr ? (
-                <Card title="3. Review & Apply" description={plan.summary}>
+              {(plan || batchPlan) && !previewErr ? (
+                <Card
+                  title="3. Review & Apply"
+                  description={batchPlan ? batchPlan.summary : plan!.summary}
+                >
                   <Stack gap="sm">
-                    <KeyValue
-                      items={[
-                        {
-                          label: 'Mode',
-                          value:
-                            plan.effectiveMode === 'workspace'
-                              ? 'Folder workspace move'
-                              : 'Session tab move'
-                        },
-                        { label: 'Target project', value: plan.targetRepoName },
-                        { label: 'Sessions', value: String(plan.sessionIds.length) }
-                      ]}
-                    />
+                    {batchPlan ? (
+                      <KeyValue
+                        items={[
+                          { label: 'Mode', value: `Batch move (${batchPlan.totalChats} chats)` },
+                          { label: 'Total sessions', value: String(batchPlan.totalSessions) },
+                          { label: 'Orca restarts', value: scan.orcaRunning ? '1 (for entire batch)' : '0' }
+                        ]}
+                      />
+                    ) : (
+                      <KeyValue
+                        items={[
+                          {
+                            label: 'Mode',
+                            value:
+                              plan!.effectiveMode === 'workspace'
+                                ? 'Folder workspace move'
+                                : 'Session tab move'
+                          },
+                          { label: 'Target project', value: plan!.targetRepoName },
+                          { label: 'Sessions', value: String(plan!.sessionIds.length) }
+                        ]}
+                      />
+                    )}
 
-                    {plan.warnings.length > 0 ? (
+                    {(batchPlan ? batchPlan.warnings : plan!.warnings).length > 0 ? (
                       <Callout tone="warning" title="Notes" icon="warning">
                         <Stack gap="xs">
-                          {plan.warnings.map((w, idx) => (
+                          {(batchPlan ? batchPlan.warnings : plan!.warnings).map((w, idx) => (
                             <Text key={idx} size="xs">
                               • {w}
                             </Text>
@@ -776,9 +961,11 @@ export default function Panel() {
                       </Callout>
                     ) : null}
 
-                    <Collapsible title={`Database operations (${plan.dbOperations.length})`}>
+                    <Collapsible
+                      title={`Database operations (${(batchPlan ? batchPlan.dbOperations : plan!.dbOperations).length})`}
+                    >
                       <Stack gap="xs">
-                        {plan.dbOperations.map((op, i) => (
+                        {(batchPlan ? batchPlan.dbOperations : plan!.dbOperations).map((op, i) => (
                           <Text key={i} size="xs" muted>
                             {i + 1}. {op}
                           </Text>
@@ -795,7 +982,13 @@ export default function Panel() {
                         disabled={Boolean(busy)}
                         onPress={() => set(confirmMoveAtom, true)}
                       >
-                        {scan.orcaRunning ? 'Move Chat & Restart Orca' : 'Move Chat Now'}
+                        {batchPlan
+                          ? scan.orcaRunning
+                            ? `Move ${batchPlan.totalChats} Chats & Restart Orca`
+                            : `Move ${batchPlan.totalChats} Chats Now`
+                          : scan.orcaRunning
+                            ? 'Move Chat & Restart Orca'
+                            : 'Move Chat Now'}
                       </Button>
                     ) : (
                       <Callout
@@ -810,8 +1003,8 @@ export default function Panel() {
                         <Stack gap="xs">
                           <Text size="xs">
                             {scan.orcaRunning
-                              ? 'Orca will quit cleanly so its in-memory state flushes, a full SQLite backup will be saved, both databases will be updated & hash-verified, and Orca will reopen automatically.'
-                              : 'A full SQLite backup will be saved and both databases will be updated atomically.'}
+                              ? 'Orca will quit once, save one full SQLite backup, update & hash-verify all selected chats in a single transaction, and reopen automatically.'
+                              : 'A full SQLite backup will be saved and all selected chats will be updated atomically.'}
                           </Text>
                           <Row gap="xs">
                             <Button

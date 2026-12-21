@@ -108,6 +108,22 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
           message: 'Restarting Orca to safely apply: Move "Dietary log" -> "Work".'
         }
       },
+      'move.previewBatch': () => ({
+        batch: {
+          plans: [samplePlan],
+          totalChats: 1,
+          totalSessions: 1,
+          warnings: [],
+          dbOperations: samplePlan.dbOperations,
+          summary: samplePlan.summary
+        }
+      }),
+      'move.executeBatch': () => ({
+        mode: 'detached',
+        jobId: 'batch-1',
+        status: 'stopping-orca',
+        message: 'Restarting Orca to safely apply batch.'
+      }),
       'bundle.listLocal': () => ({ files: [] }),
       'remote.peers': () => ({
         peers: [
@@ -137,6 +153,11 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
   await view.press({ text: 'Confirm Move' })
   await view.settled()
   assert.equal(executed, 1)
+
+  // Toggle multi-select batch mode
+  await view.toggle({ label: 'Select multiple' })
+  await view.settled()
+  assert.ok(view.find({ text: /Move 1 Chats & Restart Orca/ }))
 
   // Switch to Cross-Computer tab
   await view.select({ label: 'Chat Mover Views' }, 'transfer')

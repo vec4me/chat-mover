@@ -99,6 +99,22 @@ export type MoveExecutionResult = {
   plan: MovePlan
 }
 
+export type BatchMovePlan = {
+  plans: MovePlan[]
+  totalChats: number
+  totalSessions: number
+  warnings: string[]
+  dbOperations: string[]
+  summary: string
+}
+
+export type BatchMoveExecutionResult = {
+  ok: true
+  backupId: string
+  backupDir: string
+  batch: BatchMovePlan
+}
+
 export function defaultOrcaDataDir(): string
 export function resolveOrcaPaths(orcaDataDir?: string): {
   dataDir: string
@@ -112,11 +128,20 @@ export function resolveOrcaPaths(orcaDataDir?: string): {
 }
 export function scanOrcaState(orcaDataDir?: string): OrcaScanResult
 export function previewMove(orcaDataDir: string | undefined, request: MoveRequest): MovePlan
+export function previewBatchMove(
+  orcaDataDir: string | undefined,
+  requests: MoveRequest[]
+): BatchMovePlan
 export function applyMovePlan(
   orcaDataDir: string | undefined,
   request: MoveRequest,
   options?: { allowWhileRunning?: boolean }
 ): MoveExecutionResult
+export function applyBatchMovePlan(
+  orcaDataDir: string | undefined,
+  requests: MoveRequest[],
+  options?: { allowWhileRunning?: boolean }
+): BatchMoveExecutionResult
 export function restoreBackup(
   orcaDataDir: string | undefined,
   backupId: string,

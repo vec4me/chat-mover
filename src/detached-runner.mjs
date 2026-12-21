@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { importChatBundle } from './bundle.mjs'
 import {
+  applyBatchMovePlan,
   applyMovePlan,
   defaultOrcaDataDir,
   detectRunningOrca,
@@ -221,6 +222,8 @@ export async function runJob(jobPath) {
         bundlePath: job.bundlePath,
         ...job.importOptions
       })
+    } else if (job.action === 'batch-move') {
+      result = applyBatchMovePlan(job.orcaDataDir, job.requests)
     } else {
       result = applyMovePlan(job.orcaDataDir, job.request)
     }

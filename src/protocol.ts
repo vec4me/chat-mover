@@ -5,6 +5,8 @@ import type {
   LocalBundleFile
 } from './bundle.mjs'
 import type {
+  BatchMoveExecutionResult,
+  BatchMovePlan,
   MoveExecutionResult,
   MovePlan,
   MoveRequest,
@@ -14,7 +16,7 @@ import type { RemoteScanResult, SshPushResult, TailscalePeer } from './remote-ss
 
 export type LastJobStatus = {
   jobId: string
-  action: 'move' | 'restore' | 'import-bundle'
+  action: 'move' | 'batch-move' | 'restore' | 'import-bundle'
   status: 'running' | 'completed' | 'error'
   step: string
   startedAt: number
@@ -22,6 +24,7 @@ export type LastJobStatus = {
   finishedAt?: number
   result?:
     | MoveExecutionResult
+    | BatchMoveExecutionResult
     | ImportBundleResult
     | { ok: true; backupId: string; restoredAt: number }
   error?: string
@@ -34,6 +37,7 @@ export type MoveTriggerResult = {
   message: string
   result?:
     | MoveExecutionResult
+    | BatchMoveExecutionResult
     | ImportBundleResult
     | { ok: true; backupId: string; restoredAt: number }
 }
@@ -55,6 +59,16 @@ declare module 'orca' {
     /** Execute a move (inline if Orca is stopped, or via detached safe restart runner if running). */
     'move.execute': {
       input: { request: MoveRequest; restartOrca?: boolean }
+      output: MoveTriggerResult
+    }
+    /** Preview a batch move of multiple chats at once. */
+    'move.previewBatch': {
+      input: { requests: MoveRequest[] }
+      output: { batch: BatchMovePlan }
+    }
+    /** Execute a batch move of multiple chats in a single transaction and restart. */
+    'move.executeBatch': {
+      input: { requests: MoveRequest[]; restartOrca?: boolean }
       output: MoveTriggerResult
     }
     /** Restore both Orca databases from a saved backup. */
