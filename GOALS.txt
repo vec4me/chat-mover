@@ -1,0 +1,8 @@
+Chat Mover Goals
+
+[x] Local single-chat, workspace-extract, git-target, and batch migrations across SQLite
+[x] Pre-migration SQLite backups with WAL/SHM, restore, delete, and pruning
+[x] Platform-independent auto-restart runner (SIGTERM + orca open) with serve-mode guard
+[x] Cross-computer .orca-chat.tar.gz bundles with SHA-256 integrity and Claude copy isolation
+[x] Direct async SSH/Tailscale transfers across MacBook Pro, Legion 5, and Mac Mini
+[x] Top-level tests/ suite and jeffs_general.men codebase alignment
