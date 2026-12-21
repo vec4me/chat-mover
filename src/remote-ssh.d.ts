@@ -17,7 +17,9 @@ export type SshPushResult = {
   ok: true
   sshTarget: string
   bundleSizeBytes: number
-  remoteResult: ImportBundleResult
+  staged: boolean
+  remoteCommand?: string
+  remoteResult?: ImportBundleResult
 }
 
 export function listTailscalePeers(): TailscalePeer[]
@@ -32,6 +34,5 @@ export function pushChatOverSsh(
     targetWorktreeId?: string
     newDisplayName?: string
     importAsCopy?: boolean
-    restartRemoteOrca?: boolean
   }
 ): SshPushResult

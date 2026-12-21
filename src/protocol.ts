@@ -30,11 +30,21 @@ export type LastJobStatus = {
   error?: string
 }
 
-export type MoveTriggerResult = {
-  mode: 'inline' | 'detached'
+export type StagedJobInfo = {
   jobId: string
-  status: string
+  action: 'move' | 'batch-move' | 'restore' | 'import-bundle'
+  summary: string
+  jobPath: string
+  command: string
+  createdAt: number
+}
+
+export type MoveTriggerResult = {
+  mode: 'inline' | 'staged'
+  jobId: string
+  status: 'completed' | 'staged'
   message: string
+  stagedJob?: StagedJobInfo
   result?:
     | MoveExecutionResult
     | BatchMoveExecutionResult
@@ -49,6 +59,7 @@ declare module 'orca' {
       output: {
         state: OrcaScanResult
         lastJob: LastJobStatus | null
+        stagedJob: StagedJobInfo | null
       }
     }
     /** Compute a dry-run migration plan and list every DB mutation without touching disk. */
@@ -56,9 +67,9 @@ declare module 'orca' {
       input: { request: MoveRequest }
       output: { plan: MovePlan }
     }
-    /** Execute a move (inline if Orca is stopped, or via detached safe restart runner if running). */
+    /** Apply a move immediately when offline, or stage it with a portable apply command when Orca is running. */
     'move.execute': {
-      input: { request: MoveRequest; restartOrca?: boolean }
+      input: { request: MoveRequest }
       output: MoveTriggerResult
     }
     /** Preview a batch move of multiple chats at once. */
@@ -66,18 +77,22 @@ declare module 'orca' {
       input: { requests: MoveRequest[] }
       output: { batch: BatchMovePlan }
     }
-    /** Execute a batch move of multiple chats in a single transaction and restart. */
+    /** Apply a batch move immediately when offline, or stage it when Orca is running. */
     'move.executeBatch': {
-      input: { requests: MoveRequest[]; restartOrca?: boolean }
+      input: { requests: MoveRequest[] }
       output: MoveTriggerResult
     }
-    /** Restore both Orca databases from a saved backup. */
+    /** Restore both Orca databases from a saved backup (immediate when offline, staged when running). */
     'backup.restore': {
-      input: { backupId: string; restartOrca?: boolean }
+      input: { backupId: string }
       output: MoveTriggerResult
     }
     /** Dismiss the last completed/errored job banner. */
     'job.dismiss': {
+      output: { ok: true }
+    }
+    /** Clear the currently staged pending job file. */
+    'job.clearStaged': {
       output: { ok: true }
     }
     /** Export a chat workspace or session(s) as a portable `.orca-chat.tar.gz` bundle. */
@@ -102,7 +117,6 @@ declare module 'orca' {
         targetWorktreeId?: string
         newDisplayName?: string
         importAsCopy?: boolean
-        restartOrca?: boolean
       }
       output: MoveTriggerResult
     }
@@ -125,7 +139,6 @@ declare module 'orca' {
         targetWorktreeId?: string
         newDisplayName?: string
         importAsCopy?: boolean
-        restartRemoteOrca?: boolean
       }
       output: SshPushResult
     }
@@ -135,6 +148,7 @@ declare module 'orca' {
     'state.updated': {
       state: OrcaScanResult
       lastJob: LastJobStatus | null
+      stagedJob: StagedJobInfo | null
     }
   }
 }

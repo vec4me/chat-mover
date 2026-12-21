@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,9 +77,9 @@ const SSH_OPTS = [
   'StrictHostKeyChecking=accept-new'
 ]
 
-function runSsh(sshTarget, remoteScript, inputBuffer) {
+function runSsh(sshTarget, remoteScript) {
   const res = spawnSync('ssh', [...SSH_OPTS, sshTarget, 'sh', '-s'], {
-    input: inputBuffer ? Buffer.concat([Buffer.from(remoteScript + '\n'), inputBuffer]) : remoteScript,
+    input: remoteScript,
     encoding: 'utf8',
     timeout: 60_000,
     maxBuffer: 25 * 1024 * 1024
@@ -98,7 +98,7 @@ function getModuleBundleArchive() {
   return execFileSync('tar', ['-czf', '-', '-C', srcDir, ...files])
 }
 
-// Remote shell preamble: locates Node >= 22 (with node:sqlite) or Orca's ELECTRON_RUN_AS_NODE=1
+// Remote shell helper: locates Node >= 22 (with node:sqlite) or Orca's ELECTRON_RUN_AS_NODE=1
 const REMOTE_FIND_NODE_SH = `
 find_node() {
   for cand in "$(command -v node 2>/dev/null || true)" "$HOME/.local/bin/node" "/opt/homebrew/bin/node" "/usr/local/bin/node" "$HOME/.openclaw/tools/node/bin/node"; do
@@ -123,7 +123,6 @@ export function inspectRemoteOrca(sshTargetRaw) {
   const remoteId = randomUUID().slice(0, 8)
   const remoteDir = `/tmp/orca-cm-${remoteId}`
 
-  // Upload modules via tar over stdin
   const uploadRes = spawnSync(
     'ssh',
     [...SSH_OPTS, sshTarget, `mkdir -p ${remoteDir} && tar -xzf - -C ${remoteDir}`],
@@ -178,8 +177,7 @@ export function pushChatOverSsh(orcaDataDir, options) {
     targetRepoId,
     targetWorktreeId,
     newDisplayName,
-    importAsCopy = false,
-    restartRemoteOrca = true
+    importAsCopy = false
   } = options
 
   const sshTarget = validateSshTarget(sshTargetRaw)
@@ -187,6 +185,7 @@ export function pushChatOverSsh(orcaDataDir, options) {
   const localBundle = join(tmpLocalDir, 'chat-bundle.orca-chat.tar.gz')
   const remoteId = randomUUID().slice(0, 8)
   const remoteDir = `/tmp/orca-cm-${remoteId}`
+  let keepRemoteDir = false
 
   try {
     const exported = exportChatBundle(orcaDataDir, {
@@ -214,7 +213,9 @@ export function pushChatOverSsh(orcaDataDir, options) {
     )
     if (uploadBundle.error) throw uploadBundle.error
     if (uploadBundle.status !== 0) {
-      throw new Error((uploadBundle.stderr || uploadBundle.stdout || 'Failed uploading bundle over SSH').trim())
+      throw new Error(
+        (uploadBundle.stderr || uploadBundle.stdout || 'Failed uploading bundle over SSH').trim()
+      )
     }
 
     const jobSpec = JSON.stringify({
@@ -222,7 +223,6 @@ export function pushChatOverSsh(orcaDataDir, options) {
       action: 'import-bundle',
       bundlePath: `${remoteDir}/bundle.orca-chat.tar.gz`,
       statusPath: `${remoteDir}/status.json`,
-      restartOrca: restartRemoteOrca,
       importOptions: {
         targetRepoId,
         targetWorktreeId,
@@ -239,26 +239,45 @@ cat > ${remoteDir}/job.json << 'ORCA_JOB_EOF'
 ${jobSpec}
 ORCA_JOB_EOF
 cd ${remoteDir}
-eval "$NODE_CMD" ./detached-runner.mjs ./job.json >/dev/null
-cat ${remoteDir}/status.json
+eval "$NODE_CMD" -e '
+import { scanOrcaState } from "./migrator.mjs";
+import { runJob } from "./detached-runner.mjs";
+const scan = scanOrcaState();
+if (scan.orcaRunning) {
+  console.log(JSON.stringify({ staged: true, pids: scan.orcaPids }));
+  process.exit(0);
+}
+const result = await runJob("./job.json");
+console.log(JSON.stringify({ staged: false, result }));
+'
 `
     const out = runSsh(sshTarget, remoteScript)
-    const status = JSON.parse(out.trim())
-    if (status.status !== 'completed') {
-      throw new Error(status.error || 'Remote import failed')
+    const parsed = JSON.parse(out.trim().split('\n').pop())
+    if (parsed.staged) {
+      keepRemoteDir = true
+      return {
+        ok: true,
+        sshTarget,
+        bundleSizeBytes: exported.sizeBytes,
+        staged: true,
+        remoteCommand: `node ${remoteDir}/detached-runner.mjs ${remoteDir}/job.json`
+      }
     }
 
     return {
       ok: true,
       sshTarget,
       bundleSizeBytes: exported.sizeBytes,
-      remoteResult: status.result
+      staged: false,
+      remoteResult: parsed.result
     }
   } finally {
     rmSync(tmpLocalDir, { recursive: true, force: true })
-    spawnSync('ssh', [...SSH_OPTS, sshTarget, `rm -rf ${remoteDir}`], {
-      stdio: 'ignore',
-      timeout: 10_000
-    })
+    if (!keepRemoteDir) {
+      spawnSync('ssh', [...SSH_OPTS, sshTarget, `rm -rf ${remoteDir}`], {
+        stdio: 'ignore',
+        timeout: 10_000
+      })
+    }
   }
 }

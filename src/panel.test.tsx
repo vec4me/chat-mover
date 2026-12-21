@@ -93,19 +93,33 @@ const samplePlan: MovePlan = {
   summary: 'Move "Dietary log" -> "Work"'
 }
 
-test('renders chats, previews move, and triggers confirmed execution', async () => {
+const sampleStagedJob = {
+  jobId: 'job-1',
+  action: 'move' as const,
+  summary: 'Move "Dietary log" -> "Work"',
+  jobPath: '/tmp/orca/chat-mover-backups/staged-job.json',
+  command: 'node "/tmp/plugin/src/detached-runner.mjs" "/tmp/orca/chat-mover-backups/staged-job.json"',
+  createdAt: 1700000000000
+}
+
+test('renders chats, previews move, and triggers confirmed staged execution', async () => {
   let executed = 0
   const host = mockHost({
     requests: {
-      'state.scan': () => ({ state: sampleState, lastJob: null }),
+      'state.scan': () => ({
+        state: sampleState,
+        lastJob: null,
+        stagedJob: executed > 0 ? sampleStagedJob : null
+      }),
       'move.preview': () => ({ plan: samplePlan }),
       'move.execute': () => {
         executed++
         return {
-          mode: 'detached',
+          mode: 'staged',
           jobId: 'job-1',
-          status: 'stopping-orca',
-          message: 'Restarting Orca to safely apply: Move "Dietary log" -> "Work".'
+          status: 'staged',
+          stagedJob: sampleStagedJob,
+          message: 'Staged "Move Dietary log -> Work". Quit Orca, run the command below, then reopen Orca.'
         }
       },
       'move.previewBatch': () => ({
@@ -119,10 +133,11 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
         }
       }),
       'move.executeBatch': () => ({
-        mode: 'detached',
+        mode: 'staged',
         jobId: 'batch-1',
-        status: 'stopping-orca',
-        message: 'Restarting Orca to safely apply batch.'
+        status: 'staged',
+        stagedJob: { ...sampleStagedJob, jobId: 'batch-1', action: 'batch-move' },
+        message: 'Staged batch move. Quit Orca, run the command below, then reopen Orca.'
       }),
       'bundle.listLocal': () => ({ files: [] }),
       'remote.peers': () => ({
@@ -136,7 +151,8 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
           }
         ]
       }),
-      'job.dismiss': () => ({ ok: true })
+      'job.dismiss': () => ({ ok: true }),
+      'job.clearStaged': () => ({ ok: true })
     }
   })
 
@@ -144,20 +160,21 @@ test('renders chats, previews move, and triggers confirmed execution', async () 
   await view.settled()
   assert.ok(view.find({ label: 'Dietary log' }))
   assert.ok(view.find({ label: '3. Review & Apply' }))
-  assert.ok(view.find({ text: /Move Chat & Restart Orca/ }))
+  assert.ok(view.find({ text: /Stage Move/ }))
 
-  await view.press({ text: 'Move Chat & Restart Orca' })
+  await view.press({ text: 'Stage Move' })
   await view.settled()
-  assert.ok(view.find({ text: 'Confirm Move' }))
+  assert.ok(view.find({ text: 'Confirm Stage' }))
 
-  await view.press({ text: 'Confirm Move' })
+  await view.press({ text: 'Confirm Stage' })
   await view.settled()
   assert.equal(executed, 1)
+  assert.ok(view.find({ text: /Cancel Staged/ }))
 
   // Toggle multi-select batch mode
   await view.toggle({ label: 'Select multiple' })
   await view.settled()
-  assert.ok(view.find({ text: /Move 1 Chats & Restart Orca/ }))
+  assert.ok(view.find({ text: /Stage Move \(1 Chats\)/ }))
 
   // Switch to Cross-Computer tab
   await view.select({ label: 'Chat Mover Views' }, 'transfer')

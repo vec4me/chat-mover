@@ -6,6 +6,7 @@ import {
   Callout,
   Card,
   Checkbox,
+  Code,
   Collapsible,
   derived,
   EmptyState,
@@ -40,11 +41,12 @@ import type {
   ProjectSummary,
   WorkspaceSummary
 } from './migrator.mjs'
-import type { LastJobStatus } from './protocol'
+import type { LastJobStatus, StagedJobInfo } from './protocol'
 import type { RemoteScanResult, TailscalePeer } from './remote-ssh.mjs'
 
 const scanAtom = atom<OrcaScanResult | null>(null)
 const lastJobAtom = atom<LastJobStatus | null>(null)
+const stagedJobAtom = atom<StagedJobInfo | null>(null)
 const loadingAtom = atom<boolean>(true)
 const errorAtom = atom<string | null>(null)
 const busyActionAtom = atom<string | null>(null)
@@ -85,6 +87,7 @@ const remoteScanAtom = atom<RemoteScanResult | null>(null)
 const remoteTargetRepoIdAtom = atom<string>('')
 const sshImportAsCopyAtom = atom<boolean>(false)
 const confirmSshPushAtom = atom<boolean>(false)
+const remoteStagedCmdAtom = atom<string | null>(null)
 
 const visibleProjects = derived<ProjectSummary[]>(() => {
   const scan = read(scanAtom)
@@ -151,7 +154,10 @@ function syncDefaultsAfterScan(scan: OrcaScanResult): void {
       visibleProj.find((p) => !chosenWs || p.id !== chosenWs.repoId) ?? visibleProj[0] ?? null
     set(targetRepoIdAtom, other ? other.id : '')
   }
-  if (!read(importTargetRepoIdAtom) || !visibleProj.some((p) => p.id === read(importTargetRepoIdAtom))) {
+  if (
+    !read(importTargetRepoIdAtom) ||
+    !visibleProj.some((p) => p.id === read(importTargetRepoIdAtom))
+  ) {
     set(importTargetRepoIdAtom, visibleProj[0]?.id ?? '')
   }
   set(targetWorktreeIdAtom, '__new__')
@@ -270,6 +276,7 @@ async function refreshState(): Promise<void> {
     const res = await plugin.request('state.scan')
     set(scanAtom, res.state)
     set(lastJobAtom, res.lastJob)
+    set(stagedJobAtom, res.stagedJob)
     syncDefaultsAfterScan(res.state)
     await Promise.all([refreshPreview(), refreshTransferLists()])
   } catch (err) {
@@ -313,47 +320,6 @@ function selectTargetProject(repoId: string): void {
   void refreshPreview()
 }
 
-async function executeMove(): Promise<void> {
-  if (read(multiSelectAtom)) {
-    const reqs = buildBatchMoveRequests()
-    if (reqs.length === 0) return
-    set(busyActionAtom, `Moving ${reqs.length} chats...`)
-    set(errorAtom, null)
-    set(noticeMessageAtom, null)
-    try {
-      const res = await plugin.request('move.executeBatch', { requests: reqs, restartOrca: true })
-      set(confirmMoveAtom, false)
-      set(noticeMessageAtom, res.message)
-      if (res.mode === 'inline') {
-        await refreshState()
-      }
-    } catch (err) {
-      set(errorAtom, err instanceof Error ? err.message : String(err))
-    } finally {
-      set(busyActionAtom, null)
-    }
-    return
-  }
-
-  const req = buildMoveRequest()
-  if (!req) return
-  set(busyActionAtom, 'Moving chat...')
-  set(errorAtom, null)
-  set(noticeMessageAtom, null)
-  try {
-    const res = await plugin.request('move.execute', { request: req, restartOrca: true })
-    set(confirmMoveAtom, false)
-    set(noticeMessageAtom, res.message)
-    if (res.mode === 'inline') {
-      await refreshState()
-    }
-  } catch (err) {
-    set(errorAtom, err instanceof Error ? err.message : String(err))
-  } finally {
-    set(busyActionAtom, null)
-  }
-}
-
 function toggleWorktreeChecked(worktreeId: string, checked: boolean): void {
   const prev = read(selectedWorktreeIdsAtom)
   const next = checked
@@ -367,17 +333,55 @@ function toggleWorktreeChecked(worktreeId: string, checked: boolean): void {
   void refreshPreview()
 }
 
-async function executeRestore(backupId: string): Promise<void> {
-  set(busyActionAtom, 'Restoring backup...')
+async function executeMove(): Promise<void> {
+  if (read(multiSelectAtom)) {
+    const reqs = buildBatchMoveRequests()
+    if (reqs.length === 0) return
+    set(busyActionAtom, `Staging ${reqs.length} chats...`)
+    set(errorAtom, null)
+    set(noticeMessageAtom, null)
+    try {
+      const res = await plugin.request('move.executeBatch', { requests: reqs })
+      set(confirmMoveAtom, false)
+      set(noticeMessageAtom, res.message)
+      if (res.stagedJob) set(stagedJobAtom, res.stagedJob)
+      if (res.mode === 'inline') await refreshState()
+    } catch (err) {
+      set(errorAtom, err instanceof Error ? err.message : String(err))
+    } finally {
+      set(busyActionAtom, null)
+    }
+    return
+  }
+
+  const req = buildMoveRequest()
+  if (!req) return
+  set(busyActionAtom, 'Staging move...')
   set(errorAtom, null)
   set(noticeMessageAtom, null)
   try {
-    const res = await plugin.request('backup.restore', { backupId, restartOrca: true })
+    const res = await plugin.request('move.execute', { request: req })
+    set(confirmMoveAtom, false)
+    set(noticeMessageAtom, res.message)
+    if (res.stagedJob) set(stagedJobAtom, res.stagedJob)
+    if (res.mode === 'inline') await refreshState()
+  } catch (err) {
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function executeRestore(backupId: string): Promise<void> {
+  set(busyActionAtom, 'Staging restore...')
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    const res = await plugin.request('backup.restore', { backupId })
     set(confirmRestoreIdAtom, null)
     set(noticeMessageAtom, res.message)
-    if (res.mode === 'inline') {
-      await refreshState()
-    }
+    if (res.stagedJob) set(stagedJobAtom, res.stagedJob)
+    if (res.mode === 'inline') await refreshState()
   } catch (err) {
     set(errorAtom, err instanceof Error ? err.message : String(err))
   } finally {
@@ -431,21 +435,19 @@ async function executeImportBundle(): Promise<void> {
   const bundlePath = read(importPathAtom).trim()
   const targetRepoId = read(importTargetRepoIdAtom)
   if (!bundlePath || !targetRepoId) return
-  set(busyActionAtom, 'Importing chat bundle...')
+  set(busyActionAtom, 'Staging bundle import...')
   set(errorAtom, null)
   set(noticeMessageAtom, null)
   try {
     const res = await plugin.request('bundle.import', {
       bundlePath,
       targetRepoId,
-      importAsCopy: read(importAsCopyAtom),
-      restartOrca: true
+      importAsCopy: read(importAsCopyAtom)
     })
     set(confirmImportAtom, false)
     set(noticeMessageAtom, res.message)
-    if (res.mode === 'inline') {
-      await refreshState()
-    }
+    if (res.stagedJob) set(stagedJobAtom, res.stagedJob)
+    if (res.mode === 'inline') await refreshState()
   } catch (err) {
     set(errorAtom, err instanceof Error ? err.message : String(err))
   } finally {
@@ -459,6 +461,7 @@ async function connectRemoteSsh(): Promise<void> {
   set(busyActionAtom, `Connecting to ${target}...`)
   set(errorAtom, null)
   set(noticeMessageAtom, null)
+  set(remoteStagedCmdAtom, null)
   try {
     const remote = await plugin.request('remote.inspect', { sshTarget: target })
     set(remoteScanAtom, remote)
@@ -485,19 +488,27 @@ async function executeSshPush(): Promise<void> {
   set(busyActionAtom, `Sending "${ws.displayName}" to ${remote.hostname}...`)
   set(errorAtom, null)
   set(noticeMessageAtom, null)
+  set(remoteStagedCmdAtom, null)
   try {
     const res = await plugin.request('remote.push', {
       sshTarget: remote.sshTarget,
       sourceWorktreeId: ws.worktreeId,
       targetRepoId,
-      importAsCopy: read(sshImportAsCopyAtom),
-      restartRemoteOrca: true
+      importAsCopy: read(sshImportAsCopyAtom)
     })
     set(confirmSshPushAtom, false)
-    set(
-      noticeMessageAtom,
-      `Transferred "${res.remoteResult.displayName}" (${formatBytes(res.bundleSizeBytes)}) to ${remote.hostname} -> "${res.remoteResult.targetRepoName}".`
-    )
+    if (res.staged && res.remoteCommand) {
+      set(remoteStagedCmdAtom, res.remoteCommand)
+      set(
+        noticeMessageAtom,
+        `Remote Orca on ${remote.hostname} is running. Bundle staged on ${remote.hostname} — quit Orca there and run the command shown.`
+      )
+    } else if (res.remoteResult) {
+      set(
+        noticeMessageAtom,
+        `Transferred "${res.remoteResult.displayName}" (${formatBytes(res.bundleSizeBytes)}) to ${remote.hostname} -> "${res.remoteResult.targetRepoName}".`
+      )
+    }
   } catch (err) {
     set(errorAtom, err instanceof Error ? err.message : String(err))
   } finally {
@@ -510,11 +521,17 @@ async function dismissLastJob(): Promise<void> {
   await plugin.request('job.dismiss')
 }
 
+async function clearStagedJob(): Promise<void> {
+  set(stagedJobAtom, null)
+  await plugin.request('job.clearStaged')
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('state.updated', (payload) => {
       set(scanAtom, payload.state)
       set(lastJobAtom, payload.lastJob)
+      set(stagedJobAtom, payload.stagedJob)
       syncDefaultsAfterScan(payload.state)
       void refreshPreview()
     })
@@ -540,6 +557,7 @@ export default function Panel() {
   const loading = read(loadingAtom)
   const scan = read(scanAtom)
   const lastJob = read(lastJobAtom)
+  const stagedJob = read(stagedJobAtom)
   const error = read(errorAtom)
   const busy = read(busyActionAtom)
   const notice = read(noticeMessageAtom)
@@ -576,6 +594,7 @@ export default function Panel() {
   const remoteTargetRepoId = read(remoteTargetRepoIdAtom)
   const sshImportAsCopy = read(sshImportAsCopyAtom)
   const confirmSshPush = read(confirmSshPushAtom)
+  const remoteStagedCmd = read(remoteStagedCmdAtom)
 
   const targetWorkspaces = scan ? scan.workspaces.filter((w) => w.repoId === targetRepoId) : []
 
@@ -599,6 +618,22 @@ export default function Panel() {
           onPress={refreshState}
         />
       </Row>
+
+      {stagedJob ? (
+        <Callout tone="warning" title={`Staged: ${stagedJob.summary}`} icon="terminal">
+          <Stack gap="xs">
+            <Text size="xs">
+              Quit Orca completely, run this command in any terminal, then reopen Orca:
+            </Text>
+            <Code block>{stagedJob.command}</Code>
+            <Row justify="end">
+              <Button size="xs" variant="ghost" onPress={clearStagedJob}>
+                Cancel Staged
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
 
       {lastJob ? (
         <Callout
@@ -709,7 +744,11 @@ export default function Panel() {
                 />
               ) : (
                 <Card
-                  title={multiSelect ? `1. Source Chats (${selectedIds.length} selected)` : '1. Source Chat'}
+                  title={
+                    multiSelect
+                      ? `1. Source Chats (${selectedIds.length} selected)`
+                      : '1. Source Chat'
+                  }
                   description={`${workspaces.length} workspace(s) across ${projects.length} project(s)`}
                 >
                   <Stack gap="xs">
@@ -857,7 +896,8 @@ export default function Panel() {
                       />
                     </Field>
 
-                    {targetRepo && (targetRepo.kind === 'git' || (!multiSelect && sessionMode !== '__workspace__')) ? (
+                    {targetRepo &&
+                    (targetRepo.kind === 'git' || (!multiSelect && sessionMode !== '__workspace__')) ? (
                       <Field label="Target workspace in project">
                         <Select
                           label="Target workspace"
@@ -881,7 +921,9 @@ export default function Panel() {
                       </Field>
                     ) : null}
 
-                    {!multiSelect && (!targetRepo || targetRepo.kind === 'folder') && targetWt === '__new__' ? (
+                    {!multiSelect &&
+                    (!targetRepo || targetRepo.kind === 'folder') &&
+                    targetWt === '__new__' ? (
                       <Field label="Chat display name">
                         <Input
                           label="Chat display name"
@@ -930,7 +972,12 @@ export default function Panel() {
                         items={[
                           { label: 'Mode', value: `Batch move (${batchPlan.totalChats} chats)` },
                           { label: 'Total sessions', value: String(batchPlan.totalSessions) },
-                          { label: 'Orca restarts', value: scan.orcaRunning ? '1 (for entire batch)' : '0' }
+                          {
+                            label: 'Execution',
+                            value: scan.orcaRunning
+                              ? 'Stage -> quit Orca -> run command'
+                              : 'Immediate'
+                          }
                         ]}
                       />
                     ) : (
@@ -984,36 +1031,32 @@ export default function Panel() {
                       >
                         {batchPlan
                           ? scan.orcaRunning
-                            ? `Move ${batchPlan.totalChats} Chats & Restart Orca`
+                            ? `Stage Move (${batchPlan.totalChats} Chats)`
                             : `Move ${batchPlan.totalChats} Chats Now`
                           : scan.orcaRunning
-                            ? 'Move Chat & Restart Orca'
+                            ? 'Stage Move'
                             : 'Move Chat Now'}
                       </Button>
                     ) : (
                       <Callout
                         tone="warning"
-                        title={
-                          scan.orcaRunning
-                            ? 'Confirm Orca restart & migration'
-                            : 'Confirm migration'
-                        }
+                        title={scan.orcaRunning ? 'Stage portable migration' : 'Confirm migration'}
                         icon="warning"
                       >
                         <Stack gap="xs">
                           <Text size="xs">
                             {scan.orcaRunning
-                              ? 'Orca will quit once, save one full SQLite backup, update & hash-verify all selected chats in a single transaction, and reopen automatically.'
-                              : 'A full SQLite backup will be saved and all selected chats will be updated atomically.'}
+                              ? 'This validates the plan and saves a staged job + copy-paste command. You quit Orca, run the command, and reopen Orca.'
+                              : 'A full SQLite backup will be saved and both databases will be updated atomically.'}
                           </Text>
                           <Row gap="xs">
                             <Button
-                              tone="danger"
+                              tone="accent"
                               icon="check"
                               disabled={Boolean(busy)}
                               onPress={executeMove}
                             >
-                              {busy ? busy : 'Confirm Move'}
+                              {busy ? busy : scan.orcaRunning ? 'Confirm Stage' : 'Confirm Move'}
                             </Button>
                             <Button
                               variant="ghost"
@@ -1082,15 +1125,34 @@ export default function Panel() {
                     disabled={Boolean(busy) || !sshTarget.trim()}
                     onPress={connectRemoteSsh}
                   >
-                    {busy && busy.startsWith('Connecting') ? busy : 'Connect & List Remote Projects'}
+                    {busy && busy.startsWith('Connecting')
+                      ? busy
+                      : 'Connect & List Remote Projects'}
                   </Button>
+
+                  {remoteStagedCmd ? (
+                    <Callout tone="warning" title="Remote Orca is running" icon="terminal">
+                      <Stack gap="xs">
+                        <Text size="xs">
+                          Stop Orca on the remote machine, then run this there:
+                        </Text>
+                        <Code block>{remoteStagedCmd}</Code>
+                      </Stack>
+                    </Callout>
+                  ) : null}
 
                   {remoteScan ? (
                     <Stack gap="sm">
                       <KeyValue
                         items={[
-                          { label: 'Host', value: `${remoteScan.hostname} (${remoteScan.platform})` },
-                          { label: 'Remote Orca', value: remoteScan.orcaRunning ? 'Running' : 'Stopped' },
+                          {
+                            label: 'Host',
+                            value: `${remoteScan.hostname} (${remoteScan.platform})`
+                          },
+                          {
+                            label: 'Remote Orca',
+                            value: remoteScan.orcaRunning ? 'Running' : 'Stopped'
+                          },
                           { label: 'Projects', value: String(remoteScan.projects.length) }
                         ]}
                       />
@@ -1135,11 +1197,13 @@ export default function Panel() {
                             <Callout tone="warning" title="Confirm SSH transfer" icon="warning">
                               <Stack gap="xs">
                                 <Text size="xs">
-                                  This will copy the chat bundle to {remoteScan.hostname}, back up its databases, import it, and restart Orca there if running.
+                                  {remoteScan.orcaRunning
+                                    ? `Remote Orca on ${remoteScan.hostname} is running: this will upload and stage the bundle there with the apply command.`
+                                    : `This will upload the bundle to ${remoteScan.hostname}, save a backup, and import it right away.`}
                                 </Text>
                                 <Row gap="xs">
                                   <Button
-                                    tone="danger"
+                                    tone="accent"
                                     icon="check"
                                     disabled={Boolean(busy)}
                                     onPress={executeSshPush}
@@ -1290,24 +1354,24 @@ export default function Panel() {
                           disabled={Boolean(busy) || !importTargetRepoId}
                           onPress={() => set(confirmImportAtom, true)}
                         >
-                          {scan.orcaRunning ? 'Import Chat & Restart Orca' : 'Import Chat Now'}
+                          {scan.orcaRunning ? 'Stage Import' : 'Import Chat Now'}
                         </Button>
                       ) : (
                         <Callout tone="warning" title="Confirm bundle import" icon="warning">
                           <Stack gap="xs">
                             <Text size="xs">
                               {scan.orcaRunning
-                                ? 'Orca will stop cleanly, save a backup, import the chat & its history into this computer, and reopen Orca.'
+                                ? 'Stages the import job and gives you the command to run after quitting Orca.'
                                 : 'A backup will be saved before importing the chat into this computer.'}
                             </Text>
                             <Row gap="xs">
                               <Button
-                                tone="danger"
+                                tone="accent"
                                 icon="check"
                                 disabled={Boolean(busy)}
                                 onPress={executeImportBundle}
                               >
-                                {busy ? busy : 'Confirm Import'}
+                                {busy ? busy : scan.orcaRunning ? 'Confirm Stage' : 'Confirm Import'}
                               </Button>
                               <Button
                                 variant="ghost"
@@ -1349,7 +1413,7 @@ export default function Panel() {
                               disabled={Boolean(busy)}
                               onPress={() => executeRestore(b.id)}
                             >
-                              Confirm Restore
+                              {scan.orcaRunning ? 'Confirm Stage' : 'Confirm Restore'}
                             </Button>
                             <Button
                               size="xs"
@@ -1368,7 +1432,7 @@ export default function Panel() {
                             disabled={Boolean(busy)}
                             onPress={() => set(confirmRestoreIdAtom, b.id)}
                           >
-                            Restore
+                            {scan.orcaRunning ? 'Stage Restore' : 'Restore'}
                           </Button>
                         )}
                       </Row>
