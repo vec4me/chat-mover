@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +14,7 @@ import { runJob } from './detached-runner.mjs'
 import {
   applyBatchMovePlan,
   applyMovePlan,
+  isProcessAlive,
   previewBatchMove,
   previewMove,
   restoreBackup,
@@ -630,6 +632,199 @@ test('moves chat between afart and bfart with sparse part ordinals and restores 
     restoreBackup(dir, moved.backupId)
     const restored = scanOrcaState(dir)
     assert.equal(restored.workspaces.some((w) => w.worktreeId === wtSubA), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('edge case: real detached runner kills live dummy Orca PID via SIGTERM and applies move cleanly', async () => {
+  const { dir, wtSubA } = createSyntheticOrcaEnv({ liveOrca: false })
+  const dummy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    stdio: 'ignore'
+  })
+  try {
+    assert.ok(dummy.pid)
+    writeFileSync(join(dir, 'orcad.lock'), JSON.stringify({ pid: dummy.pid, role: 'desktop' }))
+    assert.equal(isProcessAlive(dummy.pid), true)
+
+    const host = mockHost()
+    const worker = await mountWorker(
+      { default: (orca) => registerHandlers(orca, { dataDir: dir }) },
+      { host }
+    )
+    const trigger = await worker.request('move.execute', {
+      request: { mode: 'workspace', sourceWorktreeId: wtSubA, targetRepoId: 'repo-b' }
+    })
+    assert.equal(trigger.mode, 'detached')
+    assert.equal(trigger.status, 'stopping-orca')
+
+    const statusPath = join(dir, 'profiles', 'local-default', 'chat-mover-backups', 'last-job.json')
+    const deadline = Date.now() + 10_000
+    let doneStatus: Record<string, unknown> | null = null
+    while (Date.now() < deadline) {
+      if (existsSync(statusPath)) {
+        const parsed = JSON.parse(readFileSync(statusPath, 'utf8'))
+        if (parsed.status === 'completed' || parsed.status === 'error') {
+          doneStatus = parsed
+          break
+        }
+      }
+      await new Promise((r) => setTimeout(r, 100))
+    }
+
+    assert.ok(doneStatus, 'detached runner did not finish within 10s')
+    assert.equal(doneStatus.status, 'completed')
+    assert.equal(isProcessAlive(dummy.pid), false)
+
+    const after = scanOrcaState(dir)
+    assert.equal(
+      after.workspaces.some(
+        (w) => w.worktreeId === 'repo-b::/tmp/proj-b::workspace:11111111-1111-4111-8111-111111111111'
+      ),
+      true
+    )
+    await worker.deactivate()
+  } finally {
+    try {
+      if (dummy.pid) process.kill(dummy.pid, 'SIGKILL')
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('edge case: empty workspace bundle export/import and duplicate import handling', () => {
+  const src = createSyntheticOrcaEnv({ liveOrca: false })
+  const dst = createSyntheticOrcaEnv({ liveOrca: false })
+  try {
+    // Create an empty 0-session folder workspace in src
+    const emptyWtId = 'repo-a::/tmp/proj-a::workspace:99999999-9999-4999-8999-999999999999'
+    const pDb = new DatabaseSync(join(src.dir, 'profiles', 'local-default', 'profile-state.db'))
+    const wm = (readDomain(pDb, 'worktreeMeta')?.value ?? {}) as Record<string, unknown>
+    wm[emptyWtId] = { instanceId: '99999999-9999-4999-8999-999999999999', displayName: 'Empty BFart', hostId: 'local' }
+    writeDomain(pDb, 'worktreeMeta', wm, 11, 1700000000000)
+    setProfileRevision(pDb, 11)
+    pDb.close()
+
+    const emptyBundlePath = join(src.dir, 'empty.orca-chat.tar.gz')
+    const expEmpty = exportChatBundle(src.dir, { sourceWorktreeId: emptyWtId, outputPath: emptyBundlePath })
+    assert.equal(expEmpty.manifest.sessions.length, 0)
+
+    const impEmpty = importChatBundle(dst.dir, {
+      bundlePath: emptyBundlePath,
+      targetRepoId: 'repo-b',
+      newDisplayName: 'Empty Imported'
+    })
+    assert.equal(impEmpty.displayName, 'Empty Imported')
+    assert.equal(impEmpty.importedSessionIds.length, 0)
+
+    // Populated bundle: colliding session ID in dst blocked without importAsCopy, allowed with importAsCopy: true
+    const fullBundlePath = join(src.dir, 'full.orca-chat.tar.gz')
+    exportChatBundle(src.dir, { sourceWorktreeId: src.wtSubA, outputPath: fullBundlePath })
+
+    assert.throws(
+      () => importChatBundle(dst.dir, { bundlePath: fullBundlePath, targetRepoId: 'repo-b', importAsCopy: false }),
+      /already exists/
+    )
+
+    const copied = importChatBundle(dst.dir, {
+      bundlePath: fullBundlePath,
+      targetRepoId: 'repo-b',
+      importAsCopy: true,
+      newDisplayName: 'Copied Chat'
+    })
+    assert.equal(copied.importedSessionIds.length, 1)
+    assert.notEqual(copied.importedSessionIds[0], 'sess-1')
+    assert.equal(copied.displayName, 'Copied Chat')
+  } finally {
+    rmSync(src.dir, { recursive: true, force: true })
+    rmSync(dst.dir, { recursive: true, force: true })
+  }
+})
+
+test('edge case: stale lock PID, same-project extract, git worktree shell preservation, and invalid batch errors', () => {
+  const { dir, wtMainA, wtSubA } = createSyntheticOrcaEnv({ liveOrca: false })
+  try {
+    // 1. Stale dead PID in orcad.lock must be ignored
+    writeFileSync(join(dir, 'orcad.lock'), JSON.stringify({ pid: 999999 }))
+    assert.equal(scanOrcaState(dir).orcaRunning, false)
+
+    // 2. Duplicate workspace selection in batch throws cleanly
+    assert.throws(
+      () =>
+        previewBatchMove(dir, [
+          { mode: 'workspace', sourceWorktreeId: wtSubA, targetRepoId: 'repo-b' },
+          { mode: 'workspace', sourceWorktreeId: wtSubA, targetRepoId: 'repo-b' }
+        ]),
+      /Duplicate workspace/
+    )
+
+    // 3. Same-project extract (main workspace -> new sub-chat inside repo-a)
+    const sameProj = applyMovePlan(dir, {
+      mode: 'workspace',
+      sourceWorktreeId: wtMainA,
+      targetRepoId: 'repo-a',
+      newDisplayName: 'Extracted Same Project'
+    })
+    const afterSame = scanOrcaState(dir)
+    const extracted = afterSame.workspaces.find((w) => w.worktreeId === sameProj.plan.targetWorktreeId)
+    assert.ok(extracted)
+    assert.equal(extracted.displayName, 'Extracted Same Project')
+    assert.equal(extracted.sessions[0].sessionId, 'sess-main')
+
+    // 4. Empty workspace into Git repo gives descriptive error instead of generic missing sessions
+    const emptyWtId = 'repo-a::/tmp/proj-a::workspace:88888888-8888-4888-8888-888888888888'
+    const pDb = new DatabaseSync(join(dir, 'profiles', 'local-default', 'profile-state.db'))
+    const wm = (readDomain(pDb, 'worktreeMeta')?.value ?? {}) as Record<string, unknown>
+    wm[emptyWtId] = { instanceId: '88888888-8888-4888-8888-888888888888', displayName: 'Empty One', hostId: 'local' }
+    // Also register a non-main Git worktree in repo-git with 1 session to verify its shell stays intact
+    const gitFeatWt = 'repo-git::/tmp/proj-git-feat'
+    wm[gitFeatWt] = { instanceId: 'git-feat-inst', displayName: 'feat-branch', hostId: 'local' }
+    writeDomain(pDb, 'worktreeMeta', wm, 20, 1700000000000)
+    setProfileRevision(pDb, 20)
+    pDb.close()
+
+    assert.throws(
+      () =>
+        previewMove(dir, {
+          mode: 'workspace',
+          sourceWorktreeId: emptyWtId,
+          targetRepoId: 'repo-git'
+        }),
+      /Cannot move empty workspace/
+    )
+
+    // Move session out of non-main Git worktree and ensure gitFeatWt shell is preserved
+    const sDb = new DatabaseSync(join(dir, 'agent-session-domain.db'))
+    sDb.prepare(
+      `INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)`
+    ).run(
+      'sess-git-feat',
+      JSON.stringify({
+        sessionId: 'sess-git-feat',
+        provider: 'codex',
+        conversationName: 'Git Feat Chat',
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+        location: { workspaceId: gitFeatWt, workspaceKind: 'git-worktree', executionHostId: 'local' }
+      })
+    )
+    sDb.prepare(
+      `INSERT INTO journal_chat_state (session_id, workspace_id, last_activity_at) VALUES (?, ?, ?)`
+    ).run('sess-git-feat', gitFeatWt, 1700000000000)
+    sDb.close()
+
+    const movedGitFeat = applyMovePlan(dir, {
+      mode: 'workspace',
+      sourceWorktreeId: gitFeatWt,
+      targetRepoId: 'repo-b'
+    })
+    assert.equal(movedGitFeat.plan.willCleanupSourceWorkspace, false)
+    const afterGitMove = scanOrcaState(dir)
+    const preservedGitWt = afterGitMove.workspaces.find((w) => w.worktreeId === gitFeatWt)
+    assert.ok(preservedGitWt, 'non-main git worktree shell must remain in worktreeMeta')
+    assert.equal(preservedGitWt.sessions.length, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

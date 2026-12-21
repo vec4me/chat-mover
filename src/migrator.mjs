@@ -404,6 +404,13 @@ export function computeMovePlan(raw, request) {
   let resolvedTargetWorktreeId = targetWorktreeId
 
   if (effectiveMode === 'workspace' && targetRepo.kind === 'git') {
+    if (sourceSessions.length === 0) {
+      throw new Error(
+        `Cannot move empty workspace "${
+          sourceMeta?.displayName || sourceWorktreeId
+        }" into Git project "${targetRepo.displayName}" because it has no chat sessions.`
+      )
+    }
     effectiveMode = 'sessions'
     resolvedTargetWorktreeId = targetWorktreeId || `${targetRepo.id}::${targetRepo.path}`
     warnings.push(
@@ -636,7 +643,14 @@ export function computeBatchMovePlan(raw, requests, now = Date.now()) {
   const dbOperations = []
   const seenWarnings = new Set()
 
+  const seenWorkspaceMoves = new Set()
   for (const req of requests) {
+    if ((req.mode ?? 'workspace') === 'workspace') {
+      if (seenWorkspaceMoves.has(req.sourceWorktreeId)) {
+        throw new Error(`Duplicate workspace selected in batch move: ${req.sourceWorktreeId}`)
+      }
+      seenWorkspaceMoves.add(req.sourceWorktreeId)
+    }
     const plan = computeMovePlan(raw, req)
     plans.push(plan)
     rewriteWorktreeReferencesInDomains(raw, plan, now)
@@ -799,12 +813,18 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
       `wt2:${plan.targetHostId}:${plan.targetInstanceId}`
     ]
 
-    if (plan.isSourceMain) {
-      // Preserve source project's main workspace shell, reset display name
+    const preserveSourceWorkspace = plan.isSourceMain || !plan.willCleanupSourceWorkspace
+
+    if (preserveSourceWorkspace) {
+      // Preserve source project's main/git worktree shell; reset pinned name only when extracting main folder
       raw.worktreeMeta[sourceWorktreeId] = {
         ...srcMeta,
-        displayName: plan.sourceRepoName || srcMeta.displayName,
-        displayNameIsPinned: false
+        ...(plan.isSourceMain
+          ? {
+              displayName: plan.sourceRepoName || srcMeta.displayName,
+              displayNameIsPinned: false
+            }
+          : {})
       }
     } else {
       delete raw.worktreeMeta[sourceWorktreeId]
@@ -818,7 +838,7 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
         worktreeId: targetWorktreeId
       }))
       ws.unifiedTabs[targetWorktreeId] = movedTabs
-      if (plan.isSourceMain) ws.unifiedTabs[sourceWorktreeId] = []
+      if (preserveSourceWorkspace) ws.unifiedTabs[sourceWorktreeId] = []
       else delete ws.unifiedTabs[sourceWorktreeId]
     }
 
@@ -829,7 +849,7 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
         worktreeId: targetWorktreeId
       }))
       ws.tabGroups[targetWorktreeId] = movedGroups
-      if (plan.isSourceMain) {
+      if (preserveSourceWorkspace) {
         const freshGroupId = randomUUID()
         ws.tabGroups[sourceWorktreeId] = [
           { id: freshGroupId, worktreeId: sourceWorktreeId, activeTabId: null, tabOrder: [] }
@@ -844,7 +864,7 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
     if (ws.tabGroupLayouts?.[sourceWorktreeId] !== undefined) {
       const layout = cloneJson(ws.tabGroupLayouts[sourceWorktreeId])
       ws.tabGroupLayouts[targetWorktreeId] = layout
-      if (!plan.isSourceMain) delete ws.tabGroupLayouts[sourceWorktreeId]
+      if (!preserveSourceWorkspace) delete ws.tabGroupLayouts[sourceWorktreeId]
     }
 
     for (const key of [
@@ -863,7 +883,7 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
         } else {
           ws[key][targetWorktreeId] = val
         }
-        if (plan.isSourceMain) {
+        if (preserveSourceWorkspace) {
           ws[key][sourceWorktreeId] = Array.isArray(val) ? [] : val
         } else {
           delete ws[key][sourceWorktreeId]
@@ -872,16 +892,18 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
     }
 
     // Flat per-worktree maps
-    for (const key of [
-      'activeTabIdByWorktree',
-      'activeFileIdByWorktree',
-      'activeTabTypeByWorktree',
-      'browserTabsByWorktree',
-      'activeBrowserTabIdByWorktree',
-      'browserPagesByWorkspace'
-    ]) {
-      if (ws[key] && typeof ws[key] === 'object') {
-        moveRecordKey(ws[key], sourceWorktreeId, targetWorktreeId)
+    if (!preserveSourceWorkspace) {
+      for (const key of [
+        'activeTabIdByWorktree',
+        'activeFileIdByWorktree',
+        'activeTabTypeByWorktree',
+        'browserTabsByWorktree',
+        'activeBrowserTabIdByWorktree',
+        'browserPagesByWorkspace'
+      ]) {
+        if (ws[key] && typeof ws[key] === 'object') {
+          moveRecordKey(ws[key], sourceWorktreeId, targetWorktreeId)
+        }
       }
     }
 
@@ -895,7 +917,7 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
     }
 
     // Lineage maps
-    if (!plan.isSourceMain) {
+    if (!preserveSourceWorkspace) {
       moveRecordKey(raw.worktreeLineageById, sourceWorktreeId, targetWorktreeId)
       for (const entry of Object.values(raw.worktreeLineageById)) {
         if (entry && typeof entry === 'object' && entry.parentWorktreeId === sourceWorktreeId) {
@@ -911,17 +933,19 @@ function rewriteWorktreeReferencesInDomains(raw, plan, now) {
 
     // UI maps
     if (raw.ui && typeof raw.ui === 'object') {
-      if (raw.ui.lastActiveWorktreeId === sourceWorktreeId) {
+      if (raw.ui.lastActiveWorktreeId === sourceWorktreeId && !preserveSourceWorkspace) {
         raw.ui.lastActiveWorktreeId = targetWorktreeId
         raw.ui.lastActiveRepoId = plan.targetRepoId
       }
-      for (const k of [
-        'explorerDisplayRootByWorktree',
-        'showDotfilesByWorktree',
-        'notificationsMutedByWorktree'
-      ]) {
-        if (raw.ui[k] && typeof raw.ui[k] === 'object') {
-          moveRecordKey(raw.ui[k], sourceWorktreeId, targetWorktreeId)
+      if (!preserveSourceWorkspace) {
+        for (const k of [
+          'explorerDisplayRootByWorktree',
+          'showDotfilesByWorktree',
+          'notificationsMutedByWorktree'
+        ]) {
+          if (raw.ui[k] && typeof raw.ui[k] === 'object') {
+            moveRecordKey(raw.ui[k], sourceWorktreeId, targetWorktreeId)
+          }
         }
       }
     }
