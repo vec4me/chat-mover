@@ -1,0 +1,124 @@
+export type SessionSummary = {
+  sessionId: string
+  workspaceId: string
+  provider: string
+  conversationName: string
+  createdAt: number
+  updatedAt: number
+  isLive: boolean
+  lastPrompt: string
+  itemCount: number
+}
+
+export type WorkspaceSummary = {
+  worktreeId: string
+  repoId: string
+  repoName: string
+  repoKind: 'folder' | 'git'
+  repoHidden: boolean
+  displayName: string
+  isMainWorktree: boolean
+  isFolderInstance: boolean
+  instanceId: string | null
+  path: string
+  hostId: string
+  workspaceStatus: string | null
+  tabCount: number
+  sessions: SessionSummary[]
+  isLive: boolean
+  lastActivityAt: number
+}
+
+export type ProjectSummary = {
+  id: string
+  projectId: string
+  displayName: string
+  path: string
+  kind: 'folder' | 'git'
+  hidden: boolean
+  hostId: string
+  setupId: string
+  workspaceCount: number
+  chatCount: number
+}
+
+export type BackupInfo = {
+  id: string
+  createdAt: number
+  summary: string
+  sourceWorktreeId: string | null
+  targetWorktreeId: string | null
+}
+
+export type OrcaScanResult = {
+  dataDir: string
+  profileId: string
+  orcaRunning: boolean
+  orcaPids: number[]
+  projects: ProjectSummary[]
+  workspaces: WorkspaceSummary[]
+  backups: BackupInfo[]
+}
+
+export type MoveRequest = {
+  mode?: 'workspace' | 'sessions'
+  sourceWorktreeId: string
+  sessionIds?: string[]
+  targetRepoId: string
+  targetWorktreeId?: string
+  newDisplayName?: string
+  cleanupEmptySource?: boolean
+}
+
+export type MovePlan = {
+  effectiveMode: 'workspace' | 'sessions'
+  sourceWorktreeId: string
+  targetWorktreeId: string
+  targetInstanceId: string | null
+  targetRepoId: string
+  targetRepoName: string
+  targetRepoPath: string
+  targetHostId: string
+  targetSetupId: string
+  sourceRepoId: string | null
+  sourceRepoName: string | null
+  isSourceMain: boolean
+  willCreateNewWorkspace: boolean
+  willCleanupSourceWorkspace: boolean
+  displayName: string
+  sessionIds: string[]
+  warnings: string[]
+  dbOperations: string[]
+  summary: string
+}
+
+export type MoveExecutionResult = {
+  ok: true
+  backupId: string
+  backupDir: string
+  plan: MovePlan
+}
+
+export function defaultOrcaDataDir(): string
+export function resolveOrcaPaths(orcaDataDir?: string): {
+  dataDir: string
+  profileId: string
+  profileDir: string
+  profileStateDbPath: string
+  agentSessionDbPath: string
+  lockPath: string
+  runtimeJsonPath: string
+  backupsDir: string
+}
+export function scanOrcaState(orcaDataDir?: string): OrcaScanResult
+export function previewMove(orcaDataDir: string | undefined, request: MoveRequest): MovePlan
+export function applyMovePlan(
+  orcaDataDir: string | undefined,
+  request: MoveRequest,
+  options?: { allowWhileRunning?: boolean }
+): MoveExecutionResult
+export function restoreBackup(
+  orcaDataDir: string | undefined,
+  backupId: string,
+  options?: { allowWhileRunning?: boolean }
+): { ok: true; backupId: string; restoredAt: number }

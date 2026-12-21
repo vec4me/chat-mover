@@ -1,0 +1,36 @@
+{
+  "manifestVersion": 2,
+  "id": "chat-mover",
+  "name": "Chat Mover",
+  "version": "0.1.0",
+  "description": "Move Orca chats and folder workspaces between projects with atomic SQLite migration, hash verification, and automatic backups.",
+  "author": {
+    "name": "Jeffrey Skinner",
+    "url": "https://github.com/vec4me"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/vec4me/chat-mover",
+  "homepage": "https://github.com/vec4me/chat-mover",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "chat-mover",
+        "title": "Chat Mover",
+        "icon": "folder",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
