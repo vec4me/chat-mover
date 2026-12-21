@@ -151,6 +151,51 @@ function encodeClaudeProjectDir(fsPath) {
   return String(fsPath || '').replace(/[^a-zA-Z0-9]/g, '-')
 }
 
+function sha256Buffer(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+function collectRelativeFileHashes(rootDir, prefix = '', out = {}) {
+  if (!existsSync(rootDir)) return out
+  const entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )
+  for (const entry of entries) {
+    const full = join(rootDir, entry.name)
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      collectRelativeFileHashes(full, rel, out)
+    } else if (entry.isFile()) {
+      out[rel] = sha256Buffer(readFileSync(full))
+    }
+  }
+  return out
+}
+
+function transformClaudeTranscriptJsonl(rawText, { oldNativeId, newNativeId, targetCwd }) {
+  return rawText
+    .split('\n')
+    .map((line) => {
+      if (!line.trim()) return line
+      try {
+        const obj = JSON.parse(line)
+        if (obj && typeof obj === 'object') {
+          if (oldNativeId && newNativeId && obj.sessionId === oldNativeId) {
+            obj.sessionId = newNativeId
+          }
+          if (targetCwd && typeof obj.cwd === 'string') {
+            obj.cwd = targetCwd
+          }
+          return JSON.stringify(obj)
+        }
+      } catch {
+        // leave unparseable lines intact
+      }
+      return line
+    })
+    .join('\n')
+}
+
 function findCodexRolloutFile(sessionsRoot, threadId) {
   if (!existsSync(sessionsRoot) || !threadId) return null
   const stack = [sessionsRoot]
@@ -357,6 +402,9 @@ export function exportChatBundle(orcaDataDir, options) {
       }
     }
 
+    const sessionDbBytes = Buffer.from(JSON.stringify({ tables: tableRows }), 'utf8')
+    writeFileSync(join(stageDir, 'session-db.json'), sessionDbBytes)
+
     const manifest = {
       format: BUNDLE_FORMAT,
       exportedAt: Date.now(),
@@ -381,11 +429,15 @@ export function exportChatBundle(orcaDataDir, options) {
         tabGroups: srcGroups,
         tabGroupLayouts: srcLayout
       },
-      sessions: sessionMetaList
+      sessions: sessionMetaList,
+      integrity: {
+        algorithm: 'sha256',
+        sessionDbSha256: sha256Buffer(sessionDbBytes),
+        files: collectRelativeFileHashes(filesDir)
+      }
     }
 
     writeFileSync(join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2))
-    writeFileSync(join(stageDir, 'session-db.json'), JSON.stringify({ tables: tableRows }))
 
     const finalOut = outputPath || defaultBundleOutputPath(ws.displayName)
     mkdirSync(dirname(finalOut), { recursive: true })
@@ -421,7 +473,24 @@ function readBundleArchive(bundlePath) {
     if (manifest.format !== BUNDLE_FORMAT) {
       throw new Error(`Unsupported bundle format: ${manifest.format}`)
     }
-    const sessionDbData = JSON.parse(readFileSync(dbPath, 'utf8'))
+    const dbBuf = readFileSync(dbPath)
+    if (manifest.integrity?.algorithm === 'sha256') {
+      if (sha256Buffer(dbBuf) !== manifest.integrity.sessionDbSha256) {
+        throw new Error('Bundle integrity check failed: session-db.json SHA-256 mismatch.')
+      }
+      const filesDir = join(extractDir, 'files')
+      const expectedFiles = manifest.integrity.files ?? {}
+      for (const [relPath, expectedHash] of Object.entries(expectedFiles)) {
+        const target = join(filesDir, relPath)
+        if (!existsSync(target)) {
+          throw new Error(`Bundle integrity check failed: missing file ${relPath}.`)
+        }
+        if (sha256Buffer(readFileSync(target)) !== expectedHash) {
+          throw new Error(`Bundle integrity check failed: SHA-256 mismatch for ${relPath}.`)
+        }
+      }
+    }
+    const sessionDbData = JSON.parse(dbBuf.toString('utf8'))
     return { extractDir, manifest, sessionDbData }
   } catch (err) {
     rmSync(extractDir, { recursive: true, force: true })
@@ -541,10 +610,16 @@ export function importChatBundle(orcaDataDir, options) {
         )
       }
       const nextSid = exists || importAsCopy ? randomUUID() : sm.sessionId
+      const nextNativeId =
+        (exists || importAsCopy) && sm.provider === 'claude' && sm.nativeId
+          ? randomUUID()
+          : (sm.nativeId ?? null)
       sessionIdMap.set(sm.sessionId, nextSid)
       hashMap.set(sm.sessionId, {
         oldHash: sm.agyHash,
-        newHash: agySessionDirHash(nextSid)
+        newHash: agySessionDirHash(nextSid),
+        oldNativeId: sm.nativeId ?? null,
+        newNativeId: nextNativeId
       })
     }
 
@@ -701,6 +776,24 @@ export function importChatBundle(orcaDataDir, options) {
             workspaceKind: rec.location?.workspaceKind ?? 'git-worktree'
           }
           rewriteAccountHomeForTarget(rec, targetHome)
+          const hashInfo = hashMap.get(oldSid)
+          if (
+            hashInfo?.oldNativeId &&
+            hashInfo?.newNativeId &&
+            hashInfo.newNativeId !== hashInfo.oldNativeId &&
+            Array.isArray(rec.providerHandleChain)
+          ) {
+            for (const entry of rec.providerHandleChain) {
+              if (entry?.handle && typeof entry.handle === 'object') {
+                if (entry.handle.nativeId === hashInfo.oldNativeId) {
+                  entry.handle.nativeId = hashInfo.newNativeId
+                }
+                if (entry.handle.sessionId === hashInfo.oldNativeId) {
+                  entry.handle.sessionId = hashInfo.newNativeId
+                }
+              }
+            }
+          }
           if (rec.lease && typeof rec.lease === 'object') {
             rec.lease = {
               ...rec.lease,
@@ -772,9 +865,21 @@ export function importChatBundle(orcaDataDir, options) {
           encodeClaudeProjectDir(targetRepo.path)
         )
         mkdirSync(claudeDestDir, { recursive: true })
-        const existingTranscript = join(claudeDestDir, `${sm.nativeId}.jsonl`)
-        if (!importAsCopy || !existsSync(existingTranscript)) {
-          cpSync(srcClaude, claudeDestDir, { recursive: true, force: true })
+        const info = hashMap.get(sm.sessionId)
+        const dstNativeId = info?.newNativeId || sm.nativeId
+        const srcJsonl = join(srcClaude, `${sm.nativeId}.jsonl`)
+        const dstJsonl = join(claudeDestDir, `${dstNativeId}.jsonl`)
+        if (existsSync(srcJsonl)) {
+          const rewritten = transformClaudeTranscriptJsonl(readFileSync(srcJsonl, 'utf8'), {
+            oldNativeId: sm.nativeId,
+            newNativeId: dstNativeId,
+            targetCwd: targetRepo.path
+          })
+          writeFileSync(dstJsonl, rewritten)
+        }
+        const srcSubDir = join(srcClaude, sm.nativeId)
+        if (existsSync(srcSubDir)) {
+          cpSync(srcSubDir, join(claudeDestDir, dstNativeId), { recursive: true, force: true })
         }
       }
 

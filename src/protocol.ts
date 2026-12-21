@@ -77,6 +77,16 @@ declare module 'orca' {
       input: { backupId: string }
       output: MoveTriggerResult
     }
+    /** Delete a single saved backup folder. */
+    'backup.delete': {
+      input: { backupId: string }
+      output: { ok: true; deletedId: string }
+    }
+    /** Keep only the newest `keepCount` backups (default 10). */
+    'backup.prune': {
+      input: { keepCount?: number }
+      output: { ok: true; deletedIds: string[]; deletedCount: number; remainingCount: number }
+    }
     /** Dismiss the last completed/errored job banner. */
     'job.dismiss': {
       output: { ok: true }

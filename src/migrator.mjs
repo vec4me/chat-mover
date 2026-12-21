@@ -95,10 +95,14 @@ export function isProcessAlive(pid) {
 
 export function detectRunningOrca(paths) {
   const pids = new Set()
+  let role = null
   if (existsSync(paths.lockPath)) {
     try {
       const lock = JSON.parse(readFileSync(paths.lockPath, 'utf8'))
-      if (isProcessAlive(lock?.pid)) pids.add(lock.pid)
+      if (isProcessAlive(lock?.pid)) {
+        pids.add(lock.pid)
+        if (typeof lock?.role === 'string') role = lock.role
+      }
     } catch {
       // ignore malformed lock
     }
@@ -111,7 +115,7 @@ export function detectRunningOrca(paths) {
       // ignore
     }
   }
-  return { running: pids.size > 0, pids: [...pids] }
+  return { running: pids.size > 0, pids: [...pids], role }
 }
 
 function listBackups(backupsDir) {
@@ -322,6 +326,7 @@ export function scanOrcaState(orcaDataDir) {
       profileId: paths.profileId,
       orcaRunning: runningInfo.running,
       orcaPids: runningInfo.pids,
+      orcaRole: runningInfo.role,
       projects,
       workspaces,
       backups: listBackups(paths.backupsDir)
@@ -1316,4 +1321,34 @@ export function restoreBackup(orcaDataDir, backupId, options = {}) {
   }
 
   return { ok: true, backupId, restoredAt: Date.now() }
+}
+
+export function deleteBackup(orcaDataDir, backupId) {
+  const id = String(backupId ?? '').trim()
+  if (!id || id.includes('/') || id.includes('\\') || id === '.' || id === '..') {
+    throw new Error(`Invalid backup ID: ${backupId}`)
+  }
+  const paths = resolveOrcaPaths(orcaDataDir)
+  const dir = join(paths.backupsDir, id)
+  if (!existsSync(dir)) {
+    throw new Error(`Backup not found: ${id}`)
+  }
+  rmSync(dir, { recursive: true, force: true })
+  return { ok: true, deletedId: id }
+}
+
+export function pruneBackups(orcaDataDir, keepCount = 10) {
+  const keep = Math.max(1, Number.isFinite(keepCount) ? Math.floor(keepCount) : 10)
+  const paths = resolveOrcaPaths(orcaDataDir)
+  const backups = listBackups(paths.backupsDir)
+  const toDelete = backups.slice(keep)
+  for (const b of toDelete) {
+    rmSync(join(paths.backupsDir, b.id), { recursive: true, force: true })
+  }
+  return {
+    ok: true,
+    deletedIds: toDelete.map((b) => b.id),
+    deletedCount: toDelete.length,
+    remainingCount: Math.min(backups.length, keep)
+  }
 }

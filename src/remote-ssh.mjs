@@ -1,6 +1,6 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createReadStream, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,19 +77,76 @@ const SSH_OPTS = [
   'StrictHostKeyChecking=accept-new'
 ]
 
-function runSsh(sshTarget, remoteScript) {
-  const res = spawnSync('ssh', [...SSH_OPTS, sshTarget, 'sh', '-s'], {
-    input: remoteScript,
-    encoding: 'utf8',
-    timeout: 60_000,
-    maxBuffer: 25 * 1024 * 1024
-  })
-  if (res.error) throw res.error
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || '').trim()
-    throw new Error(detail || `SSH command exited with code ${res.status}`)
+function formatSshError(sshTarget, detail) {
+  const msg = String(detail || '').trim()
+  if (/permission denied/i.test(msg)) {
+    const userHint = sshTarget.includes('@') ? sshTarget : `<user>@${sshTarget}`
+    return `${msg}. Configure key-based auth for non-interactive SSH (e.g. run "ssh-copy-id ${userHint}" in a terminal) or set the SSH username.`
   }
-  return res.stdout
+  return msg
+}
+
+function runSshStream(sshTarget, remoteCmd, inputSource, timeoutMs = 120_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ssh', [...SSH_OPTS, sshTarget, remoteCmd], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
+    })
+    const stdoutChunks = []
+    const stderrChunks = []
+    let settled = false
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      reject(new Error(`SSH command timed out after ${Math.round(timeoutMs / 1000)}s`))
+    }, timeoutMs)
+
+    child.stdout.on('data', (d) => stdoutChunks.push(d))
+    child.stderr.on('data', (d) => stderrChunks.push(d))
+    child.on('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+      const stderr = Buffer.concat(stderrChunks).toString('utf8')
+      if (code !== 0) {
+        reject(new Error(formatSshError(sshTarget, stderr || stdout) || `SSH exited with code ${code}`))
+        return
+      }
+      resolve(stdout)
+    })
+
+    if (typeof inputSource === 'string' || Buffer.isBuffer(inputSource)) {
+      child.stdin.end(inputSource)
+    } else if (inputSource && typeof inputSource.pipe === 'function') {
+      inputSource.on('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        reject(err)
+      })
+      inputSource.pipe(child.stdin)
+    } else {
+      child.stdin.end()
+    }
+  })
 }
 
 function getModuleBundleArchive() {
@@ -118,21 +175,18 @@ run_node_file() {
 }
 `
 
-export function inspectRemoteOrca(sshTargetRaw) {
+export async function inspectRemoteOrca(sshTargetRaw) {
   const sshTarget = validateSshTarget(sshTargetRaw)
   const modulesTar = getModuleBundleArchive()
   const remoteId = randomUUID().slice(0, 8)
   const remoteDir = `/tmp/orca-cm-${remoteId}`
 
-  const uploadRes = spawnSync(
-    'ssh',
-    [...SSH_OPTS, sshTarget, `mkdir -p ${remoteDir} && tar -xzf - -C ${remoteDir}`],
-    { input: modulesTar, encoding: 'utf8', timeout: 30_000 }
+  await runSshStream(
+    sshTarget,
+    `mkdir -p ${remoteDir} && tar -xzf - -C ${remoteDir}`,
+    modulesTar,
+    60_000
   )
-  if (uploadRes.error) throw uploadRes.error
-  if (uploadRes.status !== 0) {
-    throw new Error((uploadRes.stderr || uploadRes.stdout || 'SSH upload failed').trim())
-  }
 
   try {
     const script = `
@@ -155,21 +209,18 @@ console.log(JSON.stringify({
 ORCA_INSPECT_EOF
 run_node_file _inspect.mjs
 `
-    const out = runSsh(sshTarget, script)
+    const out = await runSshStream(sshTarget, 'sh -s', script, 60_000)
     const parsed = JSON.parse(out.trim().split('\n').pop())
     return {
       sshTarget,
       ...parsed
     }
   } finally {
-    spawnSync('ssh', [...SSH_OPTS, sshTarget, `rm -rf ${remoteDir}`], {
-      stdio: 'ignore',
-      timeout: 10_000
-    })
+    await runSshStream(sshTarget, `rm -rf ${remoteDir}`, null, 15_000).catch(() => {})
   }
 }
 
-export function pushChatOverSsh(orcaDataDir, options) {
+export async function pushChatOverSsh(orcaDataDir, options) {
   const {
     sshTarget: sshTargetRaw,
     sourceWorktreeId,
@@ -194,28 +245,19 @@ export function pushChatOverSsh(orcaDataDir, options) {
     })
 
     const modulesTar = getModuleBundleArchive()
-    const uploadMod = spawnSync(
-      'ssh',
-      [...SSH_OPTS, sshTarget, `mkdir -p ${remoteDir} && tar -xzf - -C ${remoteDir}`],
-      { input: modulesTar, encoding: 'utf8', timeout: 30_000 }
+    await runSshStream(
+      sshTarget,
+      `mkdir -p ${remoteDir} && tar -xzf - -C ${remoteDir}`,
+      modulesTar,
+      60_000
     )
-    if (uploadMod.error) throw uploadMod.error
-    if (uploadMod.status !== 0) {
-      throw new Error((uploadMod.stderr || uploadMod.stdout || 'SSH upload failed').trim())
-    }
 
-    const bundleBytes = readFileSync(localBundle)
-    const uploadBundle = spawnSync(
-      'ssh',
-      [...SSH_OPTS, sshTarget, `cat > ${remoteDir}/bundle.orca-chat.tar.gz`],
-      { input: bundleBytes, encoding: 'utf8', timeout: 120_000 }
+    await runSshStream(
+      sshTarget,
+      `cat > ${remoteDir}/bundle.orca-chat.tar.gz`,
+      createReadStream(localBundle),
+      600_000
     )
-    if (uploadBundle.error) throw uploadBundle.error
-    if (uploadBundle.status !== 0) {
-      throw new Error(
-        (uploadBundle.stderr || uploadBundle.stdout || 'Failed uploading bundle over SSH').trim()
-      )
-    }
 
     const jobSpec = JSON.stringify({
       jobId: `ssh-${remoteId}`,
@@ -244,7 +286,7 @@ console.log(JSON.stringify({ ok: true, result }));
 ORCA_PUSH_EOF
 run_node_file _push.mjs
 `
-    const out = runSsh(sshTarget, remoteScript)
+    const out = await runSshStream(sshTarget, 'sh -s', remoteScript, 180_000)
     const parsed = JSON.parse(out.trim().split('\n').pop())
 
     return {
@@ -256,9 +298,6 @@ run_node_file _push.mjs
     }
   } finally {
     rmSync(tmpLocalDir, { recursive: true, force: true })
-    spawnSync('ssh', [...SSH_OPTS, sshTarget, `rm -rf ${remoteDir}`], {
-      stdio: 'ignore',
-      timeout: 10_000
-    })
+    await runSshStream(sshTarget, `rm -rf ${remoteDir}`, null, 15_000).catch(() => {})
   }
 }

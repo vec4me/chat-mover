@@ -81,10 +81,18 @@ const confirmImportAtom = atom<boolean>(false)
 
 const tailscalePeersAtom = atom<TailscalePeer[]>([])
 const sshTargetAtom = atom<string>('sshTarget', '', { persist: 'plugin' })
+const sshUserAtom = atom<string>('sshUser', '', { persist: 'plugin' })
 const remoteScanAtom = atom<RemoteScanResult | null>(null)
 const remoteTargetRepoIdAtom = atom<string>('')
 const sshImportAsCopyAtom = atom<boolean>(false)
 const confirmSshPushAtom = atom<boolean>(false)
+
+function formatSshTarget(target: string, user: string): string {
+  const host = target.trim()
+  const u = user.trim()
+  if (!host || !u || host.includes('@')) return host
+  return `${u}@${host}`
+}
 
 const visibleProjects = derived<ProjectSummary[]>(() => {
   const scan = read(scanAtom)
@@ -449,8 +457,44 @@ async function executeImportBundle(): Promise<void> {
   }
 }
 
+async function deleteSingleBackup(backupId: string): Promise<void> {
+  set(busyActionAtom, 'Deleting backup...')
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    await plugin.request('backup.delete', { backupId })
+    set(confirmRestoreIdAtom, null)
+    set(noticeMessageAtom, `Deleted backup ${backupId}.`)
+    await refreshState()
+  } catch (err) {
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function pruneOldBackups(): Promise<void> {
+  set(busyActionAtom, 'Pruning old backups...')
+  set(errorAtom, null)
+  set(noticeMessageAtom, null)
+  try {
+    const res = await plugin.request('backup.prune', { keepCount: 10 })
+    set(
+      noticeMessageAtom,
+      res.deletedCount > 0
+        ? `Pruned ${res.deletedCount} old backup(s); kept latest ${res.remainingCount}.`
+        : `Nothing to prune (${res.remainingCount} backup(s) total).`
+    )
+    await refreshState()
+  } catch (err) {
+    set(errorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
 async function connectRemoteSsh(): Promise<void> {
-  const target = read(sshTargetAtom).trim()
+  const target = formatSshTarget(read(sshTargetAtom), read(sshUserAtom))
   if (!target) return
   set(busyActionAtom, `Connecting to ${target}...`)
   set(errorAtom, null)
@@ -568,6 +612,8 @@ export default function Panel() {
 
   const tailscalePeers = read(tailscalePeersAtom)
   const sshTarget = read(sshTargetAtom)
+  const sshUser = read(sshUserAtom)
+  const resolvedSshTarget = formatSshTarget(sshTarget, sshUser)
   const remoteScan = read(remoteScanAtom)
   const remoteTargetRepoId = read(remoteTargetRepoIdAtom)
   const sshImportAsCopy = read(sshImportAsCopyAtom)
@@ -1080,10 +1126,29 @@ export default function Panel() {
                     />
                   </Field>
 
+                  {!sshTarget.includes('@') ? (
+                    <Field
+                      label="SSH username (optional)"
+                      description="Leave blank if configured in ~/.ssh/config or included as user@host above"
+                    >
+                      <Input
+                        label="SSH username"
+                        labelHidden
+                        placeholder="e.g. jeff or clarkn"
+                        value={sshUser}
+                        onChange={(v) => {
+                          set(sshUserAtom, v)
+                          set(remoteScanAtom, null)
+                          set(confirmSshPushAtom, false)
+                        }}
+                      />
+                    </Field>
+                  ) : null}
+
                   <Button
                     variant="outline"
                     icon="link"
-                    disabled={Boolean(busy) || !sshTarget.trim()}
+                    disabled={Boolean(busy) || !resolvedSshTarget}
                     onPress={connectRemoteSsh}
                   >
                     {busy && busy.startsWith('Connecting')
@@ -1343,6 +1408,22 @@ export default function Panel() {
 
           <Tab value="backups" label={`Backups (${scan.backups.length})`} icon="database">
             <Stack gap="sm">
+              {scan.backups.length > 10 ? (
+                <Row justify="between" align="center">
+                  <Text size="xs" muted>
+                    Showing {scan.backups.length} saved pre-migration backups
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    icon="delete"
+                    disabled={Boolean(busy)}
+                    onPress={pruneOldBackups}
+                  >
+                    Prune (Keep 10)
+                  </Button>
+                </Row>
+              ) : null}
               {scan.backups.length === 0 ? (
                 <EmptyState
                   icon="database"
@@ -1375,15 +1456,26 @@ export default function Panel() {
                             </Button>
                           </Row>
                         ) : (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            icon="upload"
-                            disabled={Boolean(busy)}
-                            onPress={() => set(confirmRestoreIdAtom, b.id)}
-                          >
-                            {scan.orcaRunning ? 'Restore & Restart' : 'Restore'}
-                          </Button>
+                          <Row gap="xs">
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              icon="upload"
+                              disabled={Boolean(busy)}
+                              onPress={() => set(confirmRestoreIdAtom, b.id)}
+                            >
+                              {scan.orcaRunning ? 'Restore & Restart' : 'Restore'}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              icon="delete"
+                              disabled={Boolean(busy)}
+                              onPress={() => deleteSingleBackup(b.id)}
+                            >
+                              Delete
+                            </Button>
+                          </Row>
                         )}
                       </Row>
                     </Stack>

@@ -13,8 +13,10 @@ import {
 import {
   applyBatchMovePlan,
   applyMovePlan,
+  deleteBackup,
   previewBatchMove,
   previewMove,
+  pruneBackups,
   resolveOrcaPaths,
   restoreBackup,
   scanOrcaState,
@@ -80,8 +82,17 @@ export function registerHandlers(
   const enqueueDetachedJob = async (
     action: LastJobStatus['action'],
     summary: string,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>,
+    orcaRole?: string | null
   ): Promise<string> => {
+    if (orcaRole === 'serve') {
+      throw Object.assign(
+        new Error(
+          'Orca is running in supervised "serve" mode. Stop the Orca serve supervisor before running DB migrations so it does not auto-respawn mid-write.'
+        ),
+        { code: 'conflict' }
+      )
+    }
     const paths = resolveOrcaPaths(getDataDir())
     mkdirSync(paths.backupsDir, { recursive: true })
     const jobId = randomUUID()
@@ -160,7 +171,7 @@ export function registerHandlers(
       }
     }
 
-    const jobId = await enqueueDetachedJob('move', plan.summary, { request })
+    const jobId = await enqueueDetachedJob('move', plan.summary, { request }, state.orcaRole)
     return {
       mode: 'detached',
       jobId,
@@ -206,7 +217,7 @@ export function registerHandlers(
       }
     }
 
-    const jobId = await enqueueDetachedJob('batch-move', batch.summary, { requests })
+    const jobId = await enqueueDetachedJob('batch-move', batch.summary, { requests }, state.orcaRole)
     return {
       mode: 'detached',
       jobId,
@@ -250,13 +261,26 @@ export function registerHandlers(
       }
     }
 
-    const jobId = await enqueueDetachedJob('restore', `Restore backup ${backupId}`, { backupId })
+    const jobId = await enqueueDetachedJob(
+      'restore',
+      `Restore backup ${backupId}`,
+      { backupId },
+      state.orcaRole
+    )
     return {
       mode: 'detached',
       jobId,
       status: 'stopping-orca',
       message: `Restarting Orca cleanly to restore backup ${backupId}.`
     }
+  })
+
+  orca.panels.handle('backup.delete', async ({ backupId }) => {
+    return deleteBackup(getDataDir(), backupId)
+  })
+
+  orca.panels.handle('backup.prune', async ({ keepCount }) => {
+    return pruneBackups(getDataDir(), keepCount)
   })
 
   orca.panels.handle('job.dismiss', async () => {
@@ -320,15 +344,20 @@ export function registerHandlers(
     }
 
     const summary = `Import "${inspected.manifest.workspace.displayName}"`
-    const jobId = await enqueueDetachedJob('import-bundle', summary, {
-      bundlePath: input.bundlePath,
-      importOptions: {
-        targetRepoId: input.targetRepoId,
-        targetWorktreeId: input.targetWorktreeId,
-        newDisplayName: input.newDisplayName,
-        importAsCopy: input.importAsCopy
-      }
-    })
+    const jobId = await enqueueDetachedJob(
+      'import-bundle',
+      summary,
+      {
+        bundlePath: input.bundlePath,
+        importOptions: {
+          targetRepoId: input.targetRepoId,
+          targetWorktreeId: input.targetWorktreeId,
+          newDisplayName: input.newDisplayName,
+          importAsCopy: input.importAsCopy
+        }
+      },
+      state.orcaRole
+    )
     return {
       mode: 'detached',
       jobId,
@@ -342,12 +371,12 @@ export function registerHandlers(
   })
 
   orca.panels.handle('remote.inspect', async ({ sshTarget }) => {
-    return inspectRemoteOrca(sshTarget)
+    return await inspectRemoteOrca(sshTarget)
   })
 
   orca.panels.handle('remote.push', async (input) => {
     orca.log(`Pushing chat ${input.sourceWorktreeId} over SSH to ${input.sshTarget}`)
-    return pushChatOverSsh(getDataDir(), input)
+    return await pushChatOverSsh(getDataDir(), input)
   })
 }
 

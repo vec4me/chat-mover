@@ -37,6 +37,11 @@ export type ChatBundleManifest = {
     tabGroupLayouts: unknown
   }
   sessions: BundleSessionMeta[]
+  integrity?: {
+    algorithm: 'sha256'
+    sessionDbSha256: string
+    files: Record<string, string>
+  }
 }
 
 export type ExportBundleResult = {

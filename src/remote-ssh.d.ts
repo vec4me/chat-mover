@@ -22,7 +22,7 @@ export type SshPushResult = {
 }
 
 export function listTailscalePeers(): TailscalePeer[]
-export function inspectRemoteOrca(sshTarget: string): RemoteScanResult
+export function inspectRemoteOrca(sshTarget: string): Promise<RemoteScanResult>
 export function pushChatOverSsh(
   orcaDataDir: string | undefined,
   options: {
@@ -34,4 +34,4 @@ export function pushChatOverSsh(
     newDisplayName?: string
     importAsCopy?: boolean
   }
-): SshPushResult
+): Promise<SshPushResult>

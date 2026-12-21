@@ -55,6 +55,7 @@ export type OrcaScanResult = {
   profileId: string
   orcaRunning: boolean
   orcaPids: number[]
+  orcaRole?: string | null
   projects: ProjectSummary[]
   workspaces: WorkspaceSummary[]
   backups: BackupInfo[]
@@ -147,3 +148,11 @@ export function restoreBackup(
   backupId: string,
   options?: { allowWhileRunning?: boolean }
 ): { ok: true; backupId: string; restoredAt: number }
+export function deleteBackup(
+  orcaDataDir: string | undefined,
+  backupId: string
+): { ok: true; deletedId: string }
+export function pruneBackups(
+  orcaDataDir: string | undefined,
+  keepCount?: number
+): { ok: true; deletedIds: string[]; deletedCount: number; remainingCount: number }

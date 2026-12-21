@@ -4,10 +4,11 @@ import {
   mkdirSync,
   readFileSync,
   readlinkSync,
+  rmSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { importChatBundle } from './bundle.mjs'
 import {
   applyBatchMovePlan,
@@ -118,6 +119,11 @@ async function stopOrcaPortably(paths, { skipProcessControl = false } = {}) {
   let running = detectRunningOrca(paths)
   if (skipProcessControl || !running.running) {
     return { wasRunning: false, guiEnv: {}, orcaExecPath: null }
+  }
+  if (running.role === 'serve') {
+    throw new Error(
+      'Orca is running in supervised "serve" mode (orcad.lock role="serve"). Stop the Orca serve supervisor before migrating databases so it does not auto-respawn mid-write.'
+    )
   }
 
   const guiEnv = captureLinuxGuiEnv(running.pids)
@@ -302,6 +308,14 @@ export async function runJob(jobPath) {
       error: err instanceof Error ? err.message : String(err)
     })
     throw err
+  } finally {
+    if (job.cleanupJobFile === true || basename(jobPath).startsWith('pending-job-')) {
+      try {
+        rmSync(jobPath, { force: true })
+      } catch {
+        // ignore cleanup error
+      }
+    }
   }
 }
 

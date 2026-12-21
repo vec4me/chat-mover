@@ -879,6 +879,34 @@ test('edge case: job.dismiss clears running banner and local move releases live 
     await worker.request('job.dismiss')
     const afterDismiss = await worker.request('state.scan')
     assert.equal(afterDismiss.lastJob, null)
+
+    // 3. backup.prune & backup.delete via worker handlers
+    applyMovePlan(dir, {
+      mode: 'workspace',
+      sourceWorktreeId: 'repo-b::/tmp/proj-b::workspace:11111111-1111-4111-8111-111111111111',
+      targetRepoId: 'repo-a'
+    })
+    assert.equal((await worker.request('state.scan')).state.backups.length, 2)
+    const pruned = await worker.request('backup.prune', { keepCount: 1 })
+    assert.equal(pruned.deletedCount, 1)
+    assert.equal(pruned.remainingCount, 1)
+    const remaining = (await worker.request('state.scan')).state.backups
+    await worker.request('backup.delete', { backupId: remaining[0].id })
+    assert.equal((await worker.request('state.scan')).state.backups.length, 0)
+
+    // 4. Supervised serve role rejects live detached execution
+    writeFileSync(join(dir, 'orcad.lock'), JSON.stringify({ pid: process.pid, role: 'serve' }))
+    await assert.rejects(
+      () =>
+        worker.request('move.execute', {
+          request: {
+            mode: 'workspace',
+            sourceWorktreeId: scanOrcaState(dir).workspaces.find((w) => w.isFolderInstance)!.worktreeId,
+            targetRepoId: 'repo-b'
+          }
+        }),
+      /supervised "serve" mode/
+    )
     await worker.deactivate()
   } finally {
     rmSync(dir, { recursive: true, force: true })
