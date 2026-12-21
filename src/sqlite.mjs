@@ -625,11 +625,13 @@ function chooseTargetWorkspaceName(sessions, fallback) {
 }
 
 export function computeMovePlan(raw, request) {
-   const mode = request.mode ?? "workspace"
+   const targetWorktreeId = request.targetWorktreeId
+   const mode =
+      request.mode ??
+      (targetWorktreeId&&targetWorktreeId !== "__new__" ? "sessions" : "workspace")
    const sourceWorktreeId = request.sourceWorktreeId
    const sessionIds = request.sessionIds
    const targetRepoId = request.targetRepoId
-   const targetWorktreeId = request.targetWorktreeId
    const newDisplayName = request.newDisplayName
    const cleanupEmptySource = request.cleanupEmptySource ?? true
 

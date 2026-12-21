@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { hostname } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
@@ -13,9 +14,11 @@ import {
    removeLocalSource,
    resolveOrcaPaths,
    restoreBackup,
-   scanOrcaState
+   scanOrcaState,
+   splitWorktreeId
 } from "./sqlite.mjs"
 import {
+   discoverRemoteTargets,
    exportChatBundle,
    importChatBundle,
    inspectChatBundle,
@@ -42,7 +45,7 @@ export function getMcpTools() {
       {
          name: "list_chats_and_projects",
          description:
-            "Inspect Orca projects, folder/git workspaces, chats (sessions), backups, and whether Orca is currently running locally.",
+            "Inspect Orca projects, folder/git workspaces, chats (sessions), backups, and known SSH/Tailscale remote computers. Searches project names, paths, chat titles, and session titles. Set includeRemote=true when looking for a project or chat on another machine (also auto-checks known remote hosts when projectQuery finds no local match).",
          inputSchema: {
             type: "object",
             additionalProperties: false,
@@ -53,7 +56,11 @@ export function getMcpTools() {
                },
                projectQuery: {
                   type: "string",
-                  description: "Optional case-insensitive filter matching project name or path."
+                  description: "Optional case-insensitive filter matching project name, path, chat title, or session name."
+               },
+               includeRemote: {
+                  type: "boolean",
+                  description: "Also query configured SSH and online Tailscale machines via inspect_remote_orca (default: false; automatic if projectQuery matches nothing locally)."
                }
             }
          }
@@ -61,7 +68,7 @@ export function getMcpTools() {
       {
          name: "preview_move_chat",
          description:
-            "Dry-run preview for moving one chat workspace, selected sessions, or a batch of chats into another project without changing SQLite.",
+            "Dry-run preview for moving a chat workspace, selected sessions, or a batch of chats into another project or into another existing chat/workspace (targetWorktreeId) on THIS machine.",
          inputSchema: {
             type: "object",
             additionalProperties: false,
@@ -69,7 +76,7 @@ export function getMcpTools() {
                mode: {
                   type: "string",
                   enum: ["workspace", "sessions"],
-                  description: "Move the whole workspace or specific sessions (default: workspace)."
+                  description: "Move the whole workspace or specific sessions (defaults to sessions if targetWorktreeId is given, else workspace)."
                },
                sourceWorktreeId: {
                   type: "string",
@@ -77,7 +84,7 @@ export function getMcpTools() {
                },
                targetRepoId: {
                   type: "string",
-                  description: "Target project id (from list_chats_and_projects)."
+                  description: "Target project id (optional if targetWorktreeId is given)."
                },
                sessionIds: {
                   type: "array",
@@ -86,7 +93,7 @@ export function getMcpTools() {
                },
                targetWorktreeId: {
                   type: "string",
-                  description: "Optional existing target workspace worktreeId when mode is sessions or target is a Git project."
+                  description: "Optional existing target chat/workspace worktreeId to merge sessions into another chat or Git worktree."
                },
                newDisplayName: {
                   type: "string",
@@ -306,24 +313,34 @@ function getConfiguredDataDir(options) {
    return undefined
 }
 
+function buildSingleMoveRequest(item) {
+   const targetWorktreeId = item.targetWorktreeId || undefined
+   const inferredRepoId = targetWorktreeId ? splitWorktreeId(targetWorktreeId)?.repoId : undefined
+   const targetRepoId = item.targetRepoId || inferredRepoId
+   if (!item.sourceWorktreeId || !targetRepoId) {
+      throw new Error("Provide sourceWorktreeId and targetRepoId (or targetWorktreeId), or a non-empty moves array.")
+   }
+   const defaultMode = targetWorktreeId && targetWorktreeId !== "__new__" ? "sessions" : "workspace"
+   return {
+      mode: item.mode || defaultMode,
+      sourceWorktreeId: item.sourceWorktreeId,
+      targetRepoId,
+      sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds : undefined,
+      targetWorktreeId,
+      newDisplayName: item.newDisplayName || undefined,
+      cleanupEmptySource: item.cleanupEmptySource !== false
+   }
+}
+
 function buildMoveRequests(args) {
    if (Array.isArray(args.moves) && args.moves.length > 0) {
-      return args.moves
-   }
-   if (!args.sourceWorktreeId || !args.targetRepoId) {
-      throw new Error("Provide sourceWorktreeId and targetRepoId, or a non-empty moves array.")
-   }
-   return [
-      {
-         mode: args.mode || "workspace",
-         sourceWorktreeId: args.sourceWorktreeId,
-         targetRepoId: args.targetRepoId,
-         sessionIds: Array.isArray(args.sessionIds) ? args.sessionIds : undefined,
-         targetWorktreeId: args.targetWorktreeId || undefined,
-         newDisplayName: args.newDisplayName || undefined,
-         cleanupEmptySource: Boolean(args.cleanupEmptySource)
+      const normalized = []
+      for (const item of args.moves) {
+         normalized.push(buildSingleMoveRequest(item))
       }
-   ]
+      return normalized
+   }
+   return [buildSingleMoveRequest(args)]
 }
 
 function enqueueDetachedRunnerJob(dataDir, action, payload, options) {
@@ -376,14 +393,33 @@ function assertMutableWhenRunning(scan) {
    }
 }
 
-function filterScanResult(scan, args) {
+function matchesWorkspaceQuery(w, query) {
+   if (!query) return true
+   if (String(w.displayName || "").toLowerCase().includes(query)) return true
+   if (String(w.repoName || "").toLowerCase().includes(query)) return true
+   if (String(w.path || "").toLowerCase().includes(query)) return true
+   if (Array.isArray(w.sessions)) {
+      for (const s of w.sessions) {
+         if (String(s.conversationName || "").toLowerCase().includes(query)) return true
+      }
+   }
+   return false
+}
+
+function filterScanResult(scan, args, remoteTargets, remoteMachines) {
    const includeSessions = args.includeSessions !== false
    const query = typeof args.projectQuery === "string" ? args.projectQuery.trim().toLowerCase() : ""
    const matchingRepoIds = new Set()
+   for (const w of scan.workspaces) {
+      if (matchesWorkspaceQuery(w, query)) {
+         matchingRepoIds.add(w.repoId)
+      }
+   }
    const projects = []
    for (const p of scan.projects) {
       if (
          !query ||
+         matchingRepoIds.has(p.id) ||
          String(p.displayName || "").toLowerCase().includes(query) ||
          String(p.path || "").toLowerCase().includes(query)
       ) {
@@ -393,18 +429,18 @@ function filterScanResult(scan, args) {
    }
    const workspaces = []
    for (const w of scan.workspaces) {
-      if (query && !matchingRepoIds.has(w.repoId)) continue
+      if (query && !matchesWorkspaceQuery(w, query) && !matchingRepoIds.has(w.repoId)) continue
       if (includeSessions) {
          workspaces.push(w)
       } else {
          workspaces.push({
             ...w,
-            sessionCount: w.sessions.length,
-            sessions: undefined
+            sessionCount: w.sessions.length
          })
       }
    }
-   return {
+   const base = {
+      localHostname: hostname(),
       dataDir: scan.dataDir,
       profileId: scan.profileId,
       orcaRunning: scan.orcaRunning,
@@ -412,8 +448,79 @@ function filterScanResult(scan, args) {
       orcaRole: scan.orcaRole ?? null,
       projects,
       workspaces,
-      backups: scan.backups
+      backups: scan.backups,
+      knownRemoteTargets: remoteTargets,
+      hint:
+         remoteTargets.length > 0
+            ? "To inspect projects or chats on another machine, pass includeRemote=true or call inspect_remote_orca with one of knownRemoteTargets."
+            : "This scan shows local projects/chats. Use inspect_remote_orca(sshTarget) to check another computer."
    }
+   if (Array.isArray(remoteMachines)) {
+      base.remoteMachines = remoteMachines
+   }
+   return base
+}
+
+async function scanRemoteMachinesForMcp(targets, query, includeSessions) {
+   const jobs = []
+   for (const target of targets) {
+      jobs.push(inspectRemoteOrca(target))
+   }
+   const settled = await Promise.allSettled(jobs)
+   const results = []
+   for (let i = 0; i < targets.length; i++) {
+      const target = targets[i]
+      const outcome = settled[i]
+      if (outcome.status !== "fulfilled") {
+         results.push({
+            sshTarget: target,
+            ok: false,
+            error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
+         })
+         continue
+      }
+      const remote = outcome.value
+      const matchRepoIds = new Set()
+      const remoteWorkspaces = []
+      for (const w of remote.workspaces || []) {
+         if (matchesWorkspaceQuery(w, query)) {
+            matchRepoIds.add(w.repoId)
+         }
+      }
+      const remoteProjects = []
+      for (const p of remote.projects || []) {
+         if (
+            !query ||
+            matchRepoIds.has(p.id) ||
+            String(p.displayName || "").toLowerCase().includes(query) ||
+            String(p.path || "").toLowerCase().includes(query)
+         ) {
+            matchRepoIds.add(p.id)
+            remoteProjects.push(p)
+         }
+      }
+      for (const w of remote.workspaces || []) {
+         if (query && !matchesWorkspaceQuery(w, query) && !matchRepoIds.has(w.repoId)) continue
+         if (includeSessions) {
+            remoteWorkspaces.push(w)
+         } else {
+            remoteWorkspaces.push({
+               ...w,
+               sessionCount: Array.isArray(w.sessions) ? w.sessions.length : 0
+            })
+         }
+      }
+      results.push({
+         sshTarget: remote.sshTarget,
+         ok: true,
+         hostname: remote.hostname,
+         platform: remote.platform,
+         orcaRunning: remote.orcaRunning,
+         projects: remoteProjects,
+         workspaces: remoteWorkspaces
+      })
+   }
+   return results
 }
 
 function handleMoveTool(dataDir, args, options) {
@@ -533,7 +640,22 @@ export async function executeMcpToolCall(name, rawArgs, options = {}) {
    const dataDir = getConfiguredDataDir(options)
 
    if (name === "list_chats_and_projects") {
-      return filterScanResult(scanOrcaState(dataDir), args)
+      const scan = scanOrcaState(dataDir)
+      const remoteTargets = options.skipRemoteDiscovery ? [] : discoverRemoteTargets()
+      const preliminary = filterScanResult(scan, args, remoteTargets, null)
+      const query = typeof args.projectQuery === "string" ? args.projectQuery.trim().toLowerCase() : ""
+      const shouldFetchRemote =
+         args.includeRemote === true ||
+         (Boolean(query)&&preliminary.projects.length === 0&&preliminary.workspaces.length === 0&&remoteTargets.length > 0)
+      if (!shouldFetchRemote) {
+         return preliminary
+      }
+      const remoteMachines = await scanRemoteMachinesForMcp(
+         remoteTargets,
+         query,
+         args.includeSessions !== false
+      )
+      return filterScanResult(scan, args, remoteTargets, remoteMachines)
    }
    if (name === "preview_move_chat") {
       const requests = buildMoveRequests(args)
@@ -668,7 +790,7 @@ export async function handleMcpMessage(msg, options = {}) {
                version: readPluginVersion()
             },
             instructions:
-               "Chat Mover tools inspect Orca projects/chats, move chats/sessions locally or across SSH/Tailscale computers, export/import .orca-chat.tar.gz bundles, and manage SQLite backups. Always call list_chats_and_projects and preview_move_chat before move_chat."
+               "Chat Mover tools inspect Orca projects/chats across this machine AND other SSH/Tailscale computers. If a destination project or chat is not found locally, call list_chats_and_projects(includeRemote: true) or inspect_remote_orca(sshTarget) using knownRemoteTargets before concluding it does not exist. You can move a chat into a project OR into another existing chat/workspace (pass targetWorktreeId). Use preview_move_chat + move_chat locally, or push_chat_ssh for cross-computer moves (verifies remote SQLite before removing source)."
          }
       }
    }

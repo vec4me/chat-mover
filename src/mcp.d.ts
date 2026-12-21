@@ -8,6 +8,7 @@ export type McpRuntimeOptions = {
    dataDir?: string
    dryRunSpawns?: string[]
    restartOrca?: boolean
+   skipRemoteDiscovery?: boolean
 }
 
 export function getMcpTools(): McpToolDefinition[]

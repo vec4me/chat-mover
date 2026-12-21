@@ -140,6 +140,8 @@ export function importChatBundle(
    }
 ): ImportBundleResult
 export function listTailscalePeers(): TailscalePeer[]
+export function listConfiguredSshHosts(sshConfigPath?: string): string[]
+export function discoverRemoteTargets(sshConfigPath?: string): string[]
 export function inspectRemoteOrca(sshTarget: string): Promise<RemoteScanResult>
 export function pushChatOverSsh(
    orcaDataDir: string | undefined,

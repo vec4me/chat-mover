@@ -1019,6 +1019,58 @@ export function listTailscalePeers() {
    }
 }
 
+export function listConfiguredSshHosts(sshConfigPath = join(homedir(), ".ssh", "config")) {
+   if (!existsSync(sshConfigPath)) return []
+   try {
+      const text = readFileSync(sshConfigPath, "utf8")
+      const hosts = []
+      const seen = new Set()
+      for (const rawLine of text.split(/\r?\n/)) {
+         const trimmed = rawLine.trim()
+         if (!trimmed || trimmed.startsWith("#")) continue
+         const match = /^Host\s+(.+)$/i.exec(trimmed)
+         if (!match) continue
+         for (const token of match[1].split(/\s+/)) {
+            const clean = token.trim()
+            if (!clean || clean.includes("*") || clean.includes("?") || clean.startsWith("!")) {
+               continue
+            }
+            if (!seen.has(clean)) {
+               seen.add(clean)
+               hosts.push(clean)
+            }
+         }
+      }
+      return hosts
+   } catch {
+      return []
+   }
+}
+
+export function discoverRemoteTargets(sshConfigPath) {
+   const targets = []
+   const seen = new Set()
+   for (const alias of listConfiguredSshHosts(sshConfigPath)) {
+      if (!seen.has(alias)) {
+         seen.add(alias)
+         targets.push(alias)
+      }
+   }
+   const localShort = hostname().toLowerCase().split(".")[0]
+   for (const peer of listTailscalePeers()) {
+      if (!peer.online) continue
+      const candidate = String(peer.hostName || "").trim()
+      if (!candidate) continue
+      const candidateShort = candidate.toLowerCase().split(".")[0]
+      if (candidateShort === localShort) continue
+      if (!seen.has(candidate)) {
+         seen.add(candidate)
+         targets.push(candidate)
+      }
+   }
+   return targets
+}
+
 function formatSshError(sshTarget, detail) {
    const msg = String(detail || "").trim()
    if (/permission denied/i.test(msg)) {

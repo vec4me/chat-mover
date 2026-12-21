@@ -19,7 +19,7 @@ import {
    verifyProfileStateDb,
    writeDomain
 } from "../src/sqlite.mjs"
-import { exportChatBundle, inspectChatBundle } from "../src/transfer.mjs"
+import { exportChatBundle, inspectChatBundle, listConfiguredSshHosts } from "../src/transfer.mjs"
 
 function makeCoreEnv() {
    const dir = mkdtempSync(join(tmpdir(), "chat-mover-core-ci-"))
@@ -378,6 +378,85 @@ test("verifyProfileStateDb accepts negative sparse ordinals and removeLocalSourc
       })
       assert.equal(removedMain.ok, true)
       assert.equal(scanOrcaState(dir).workspaces.length, 0)
+   } finally {
+      rmSync(dir, { recursive: true, force: true })
+   }
+})
+
+test("targetWorktreeId auto-selects session merge mode and MCP discovers SSH hosts and chat titles", async () => {
+   const { dir, wtA } = makeCoreEnv()
+   try {
+      const targetWt = "repo-b::/tmp/proj-b::workspace:22222222-2222-4222-8222-222222222222"
+      const pDb = new DatabaseSync(join(dir, "profiles", "local-default", "profile-state.db"))
+      writeDomain(
+         pDb,
+         "worktreeMeta",
+         {
+            [wtA]: {
+               instanceId: "11111111-1111-4111-8111-111111111111",
+               displayName: "Chat 1",
+               hostId: "local"
+            },
+            [targetWt]: {
+               instanceId: "22222222-2222-4222-8222-222222222222",
+               displayName: "Target Chat",
+               hostId: "local"
+            }
+         },
+         2,
+         1700000001000
+      )
+      writeDomain(
+         pDb,
+         "workspaceSession",
+         { unifiedTabs: { [wtA]: [], [targetWt]: [] }, tabGroups: {} },
+         2,
+         1700000001000
+      )
+      setProfileRevision(pDb, 2)
+      pDb.close()
+
+      const res = await handleMcpLine(
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 20,
+            method: "tools/call",
+            params: {
+               name: "list_chats_and_projects",
+               arguments: { projectQuery: "Target Chat" }
+            }
+         }),
+         { dataDir: dir, skipRemoteDiscovery: true }
+      )
+      const listData = JSON.parse(res.result.content[0].text)
+      assert.equal(listData.workspaces.length, 1)
+      assert.equal(listData.workspaces[0].worktreeId, targetWt)
+      assert.ok(typeof listData.localHostname === "string")
+      assert.ok(Array.isArray(listData.knownRemoteTargets))
+
+      const mergeRes = await handleMcpLine(
+         JSON.stringify({
+            jsonrpc: "2.0",
+            id: 21,
+            method: "tools/call",
+            params: {
+               name: "move_chat",
+               arguments: {
+                  sourceWorktreeId: wtA,
+                  targetWorktreeId: targetWt
+               }
+            }
+         }),
+         { dataDir: dir, skipRemoteDiscovery: true }
+      )
+      const mergeData = JSON.parse(mergeRes.result.content[0].text)
+      assert.equal(mergeData.plan.effectiveMode, "sessions")
+      assert.equal(mergeData.plan.targetWorktreeId, targetWt)
+      assert.equal(mergeData.plan.targetRepoId, "repo-b")
+
+      const sshCfg = join(dir, "ssh_config")
+      writeFileSync(sshCfg, "Host *\n  ServerAliveInterval 60\n\nHost legion-box mini-mac\n  User alice\n")
+      assert.deepEqual(listConfiguredSshHosts(sshCfg), ["legion-box", "mini-mac"])
    } finally {
       rmSync(dir, { recursive: true, force: true })
    }
