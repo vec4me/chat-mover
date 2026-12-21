@@ -2,7 +2,7 @@
    "manifestVersion": 2,
    "id": "chat-mover",
    "name": "Chat Mover",
-   "version": "0.7.0",
+   "version": "0.7.1",
    "description": "Move Orca chats and folder workspaces between projects locally or across computers (portable bundles and SSH/Tailscale) with atomic SQLite migration and automatic backups.",
    "author": {
       "name": "Jeffrey Skinner",
@@ -17,6 +17,14 @@
    "execution": "trusted-worker",
    "pluginApi": 1,
    "main": "src/_worker.ts",
+   "screenshots": [
+      {
+         "path": "assets/chat-mover-dark.png",
+         "alt": "Chat Mover sidebar panel in Orca showing local chat migration preview, backups, and MCP server tools.",
+         "caption": "Move Orca chats and workspaces between projects locally, across SSH/Tailscale, or through the built-in MCP server.",
+         "theme": "dark"
+      }
+   ],
    "contributes": {
       "panels": [
          {

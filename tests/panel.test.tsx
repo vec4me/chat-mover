@@ -131,11 +131,11 @@ test("renders chats, previews move, and triggers confirmed portable restart exec
          "remote.peers": () => ({
             peers: [
                {
-                  hostName: "jeffs-legion-5",
-                  dnsName: "jeffs-legion-5.example.ts.net",
+                  hostName: "linux-workstation",
+                  dnsName: "linux-workstation.example.ts.net",
                   os: "linux",
                   online: true,
-                  ips: ["100.126.93.35"]
+                  ips: ["100.64.0.10"]
                }
             ]
          }),

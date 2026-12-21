@@ -1153,7 +1153,7 @@ export default function Panel() {
                               <Input
                                  label="SSH target"
                                  labelHidden
-                                 placeholder="e.g. jeffs-legion-5 or jeff@100.126.93.35"
+                                 placeholder="e.g. my-linux-box or user@100.64.0.10"
                                  value={sshTarget}
                                  onChange={(v) => {
                                     set(sshTargetAtom, v)
@@ -1171,7 +1171,7 @@ export default function Panel() {
                                  <Input
                                     label="SSH username"
                                     labelHidden
-                                    placeholder="e.g. jeff or clarkn"
+                                    placeholder="e.g. alice"
                                     value={sshUser}
                                     onChange={(v) => {
                                        set(sshUserAtom, v)

@@ -8,3 +8,6 @@ What it does:
 - Export portable chat bundles (.orca-chat.tar.gz) with SHA-256 verification and import them on another machine.
 - Push chats directly over Tailscale or SSH with automatic remote Orca restart.
 - Expose an MCP server ("chat-mover") so AI agents launched inside Orca can inspect projects/chats and preview or run moves automatically.
+
+Notes:
+- On Linux desktop installs, ensure Node.js (node) is on your shell PATH so Orca can launch the built-in MCP server.
