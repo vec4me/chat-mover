@@ -588,3 +588,48 @@ test('batch moves multiple chats in one atomic transaction and one backup', () =
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('moves chat between afart and bfart with sparse part ordinals and restores backup cleanly', () => {
+  const { dir, wtSubA } = createSyntheticOrcaEnv({ liveOrca: false })
+  try {
+    // Rename repo-a/repo-b to afart/bfart and inject Orca-style sparse ordinals (0, 65536, 131072)
+    const pDb = new DatabaseSync(join(dir, 'profiles', 'local-default', 'profile-state.db'))
+    const repos = readDomain(pDb, 'repos')?.value as Array<Record<string, unknown>>
+    for (const r of repos) {
+      if (r.id === 'repo-a') r.displayName = 'afart'
+      if (r.id === 'repo-b') r.displayName = 'bfart'
+    }
+    writeDomain(pDb, 'repos', repos, 11, 1700000001000)
+    setProfileRevision(pDb, 11)
+    pDb.exec(`UPDATE profile_state_document_parts SET ordinal = ordinal * 65536`)
+    verifyProfileStateDb(pDb)
+    pDb.close()
+
+    const moved = applyMovePlan(dir, {
+      mode: 'workspace',
+      sourceWorktreeId: wtSubA,
+      targetRepoId: 'repo-b'
+    })
+    assert.equal(moved.plan.targetRepoName, 'bfart')
+
+    const mid = scanOrcaState(dir)
+    const inBfart = mid.workspaces.find((w) => w.worktreeId === moved.plan.targetWorktreeId)
+    assert.ok(inBfart)
+    assert.equal(inBfart.repoName, 'bfart')
+
+    // Move back from bfart to afart
+    const movedBack = applyMovePlan(dir, {
+      mode: 'workspace',
+      sourceWorktreeId: moved.plan.targetWorktreeId,
+      targetRepoId: 'repo-a'
+    })
+    assert.equal(movedBack.plan.targetRepoName, 'afart')
+
+    // Restore original pre-move backup (which has sparse 65536 ordinals!)
+    restoreBackup(dir, moved.backupId)
+    const restored = scanOrcaState(dir)
+    assert.equal(restored.workspaces.some((w) => w.worktreeId === wtSubA), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

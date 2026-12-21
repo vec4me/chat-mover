@@ -293,10 +293,15 @@ export function verifyProfileStateDb(db) {
          WHERE domain = ? ORDER BY ordinal`
       )
       .all(meta.domain)
+    let prevOrdinal = -1
     for (let i = 0; i < parts.length; i++) {
-      if (Number(parts[i].ordinal) !== i) {
-        throw new Error(`Part ordinal gap in ${meta.domain}: expected ${i}, got ${parts[i].ordinal}`)
+      const ord = Number(parts[i].ordinal)
+      if (!Number.isSafeInteger(ord) || ord <= prevOrdinal) {
+        throw new Error(
+          `Part ordinal order invalid in ${meta.domain}: ${parts[i].ordinal} after ${prevOrdinal}`
+        )
       }
+      prevOrdinal = ord
       if (sha256(parts[i].payload) !== parts[i].content_hash) {
         throw new Error(`Part hash mismatch in ${meta.domain} (${parts[i].part_key})`)
       }
