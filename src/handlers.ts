@@ -11,6 +11,7 @@ import {
    previewBatchMove,
    previewMove,
    pruneBackups,
+   removeLocalSource,
    resolveOrcaPaths,
    restoreBackup,
    scanOrcaState,
@@ -40,7 +41,7 @@ import {
 
 export type LastJobStatus = {
    jobId: string
-   action: "move" | "batch-move" | "restore" | "import-bundle"
+   action: "move" | "batch-move" | "restore" | "import-bundle" | "remove-source"
    status: "running" | "completed" | "error"
    step: string
    startedAt: number
@@ -143,6 +144,7 @@ declare module "orca" {
             targetWorktreeId?: string
             newDisplayName?: string
             importAsCopy?: boolean
+            keepSource?: boolean
          }
          output: SshPushResult
       }
@@ -532,7 +534,66 @@ export function registerHandlers(orca: OrcaWorkerApi, options: HandlerOptions = 
    })
 
    orca.panels.handle("remote.push", async (input) => {
-      orca.log(`Pushing chat ${input.sourceWorktreeId} over SSH to ${input.sshTarget}`)
-      return await pushChatOverSsh(getConfiguredDataDir(options), input)
+      const dataDir = getConfiguredDataDir(options)
+      orca.log(`Moving chat ${input.sourceWorktreeId} over SSH to ${input.sshTarget}`)
+      const pushed = await pushChatOverSsh(dataDir, {
+         ...input,
+         removeLocalInline: false
+      })
+      if (input.keepSource === true) {
+         return {
+            ...pushed,
+            localRemoved: false,
+            queuedLocalRemoval: false
+         }
+      }
+
+      const state = scanOrcaState(dataDir)
+      const removeSpec = {
+         sourceWorktreeId: input.sourceWorktreeId,
+         sessionIds: input.sessionIds,
+         summary: `Move "${pushed.displayName || input.sourceWorktreeId}" -> ${input.sshTarget}`,
+         remoteTargetWorktreeId: pushed.remoteResult.targetWorktreeId
+      }
+
+      if (!state.orcaRunning) {
+         const removed = removeLocalSource(dataDir, removeSpec)
+         const nextState = scanOrcaState(dataDir)
+         const jobId = randomUUID()
+         const jobRecord: LastJobStatus = {
+            jobId,
+            action: "remove-source",
+            status: "completed",
+            step: "done",
+            startedAt: Date.now(),
+            finishedAt: Date.now(),
+            result: pushed.remoteResult
+         }
+         const paths = resolveOrcaPaths(dataDir)
+         mkdirSync(paths.backupsDir, { recursive: true })
+         writeFileSync(getStatusFilePath(options), JSON.stringify(jobRecord, null, 3))
+         orca.panels.post("state.updated", { state: nextState, lastJob: jobRecord })
+         return {
+            ...pushed,
+            localRemoved: true,
+            localBackupId: removed.backupId,
+            queuedLocalRemoval: false
+         }
+      }
+
+      const jobId = await enqueueDetachedJob(
+         orca,
+         options,
+         "remove-source",
+         removeSpec.summary,
+         { removeSpec },
+         state.orcaRole
+      )
+      return {
+         ...pushed,
+         localRemoved: false,
+         queuedLocalRemoval: true,
+         localJobId: jobId
+      }
    })
 }

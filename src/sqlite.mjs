@@ -270,10 +270,10 @@ export function verifyProfileStateDb(db) {
             "SELECT part_key, ordinal, payload, content_hash FROM profile_state_document_parts WHERE domain = ? ORDER BY ordinal"
          )
          .all(meta.domain)
-      let prevOrdinal = -1
+      let prevOrdinal = Number.MIN_SAFE_INTEGER
       for (let i = 0; i < parts.length; i++) {
          const ord = Number(parts[i].ordinal)
-         if (!Number.isSafeInteger(ord)||ord <= prevOrdinal) {
+         if (!Number.isSafeInteger(ord)||(i > 0&&ord <= prevOrdinal)) {
             throw new Error(
                `Part ordinal order invalid in ${meta.domain}: ${parts[i].ordinal} after ${prevOrdinal}`
             )
@@ -1595,5 +1595,256 @@ export function pruneBackups(orcaDataDir, keepCount = 10) {
       deletedIds: toDelete.map((b) => b.id),
       deletedCount: toDelete.length,
       remainingCount: Math.min(backups.length, keep)
+   }
+}
+
+export function removeLocalSource(orcaDataDir, spec, options = {}) {
+   const paths = resolveOrcaPaths(orcaDataDir)
+   const allowWhileRunning = options.allowWhileRunning === true
+   if (!allowWhileRunning) {
+      const running = detectRunningOrca(paths)
+      if (running.running) {
+         throw new Error(
+            `Orca is still running (PID ${running.pids.join(", ")}). Stop Orca before removing moved source chat.`
+         )
+      }
+   }
+
+   const sourceWorktreeId = spec?.sourceWorktreeId
+   if (!sourceWorktreeId) {
+      throw new Error("sourceWorktreeId is required to remove moved local source.")
+   }
+
+   const now = Date.now()
+   const stamp = new Date(now).toISOString().replace(/[:.]/g, "-")
+   const backupId = `${stamp}_ssh_${randomUUID().slice(0, 8)}`
+   const backupDir = join(paths.backupsDir, backupId)
+
+   copySqliteWithSidecars(paths.profileStateDbPath, backupDir, "profile-state.db")
+   copySqliteWithSidecars(paths.agentSessionDbPath, backupDir, "agent-session-domain.db")
+
+   const profileDb = new DatabaseSync(paths.profileStateDbPath)
+   const sessionDb = new DatabaseSync(paths.agentSessionDbPath)
+
+   try {
+      profileDb.exec("PRAGMA busy_timeout = 5000;")
+      sessionDb.exec("PRAGMA busy_timeout = 5000;")
+
+      profileDb.exec("BEGIN IMMEDIATE")
+      sessionDb.exec("BEGIN IMMEDIATE")
+
+      const raw = readAllStateFromDbs(profileDb, sessionDb)
+      const parsedSource = splitWorktreeId(sourceWorktreeId)
+      const repoById = new Map()
+      for (const r of raw.repos) {
+         repoById.set(r.id, r)
+      }
+      const sourceRepo = parsedSource ? repoById.get(parsedSource.repoId) : null
+      const sourceMeta = raw.worktreeMeta[sourceWorktreeId] ?? null
+      const isSourceMain = Boolean(
+         sourceRepo&&sourceWorktreeId === `${sourceRepo.id}::${sourceRepo.path}`
+      )
+      const sourceHostId = sourceMeta?.hostId ?? "local"
+
+      const workspaceSessions = []
+      for (const row of raw.sessionRows) {
+         try {
+            const rec = JSON.parse(row.record_json)
+            if (rec?.location?.workspaceId === sourceWorktreeId) {
+               workspaceSessions.push(row.session_id)
+            }
+         } catch {
+            // ignore unparseable session record
+         }
+      }
+
+      const requestedIds =
+         Array.isArray(spec.sessionIds)&&spec.sessionIds.length > 0
+            ? spec.sessionIds
+            : workspaceSessions
+      const removeSet = new Set(requestedIds)
+      let allRemoved = true
+      for (const sid of workspaceSessions) {
+         if (!removeSet.has(sid)) {
+            allRemoved = false
+            break
+         }
+      }
+
+      const shouldRemoveWorkspace = !isSourceMain&&allRemoved&&(
+         !Array.isArray(spec.sessionIds)||spec.sessionIds.length === 0||workspaceSessions.length > 0
+      )
+
+      const ws = raw.workspaceSession
+      if (shouldRemoveWorkspace) {
+         removeWorkspaceArtifacts(raw, sourceWorktreeId, sourceHostId)
+         for (const [k, entry] of Object.entries(raw.worktreeLineageById || {})) {
+            if (k === sourceWorktreeId||(entry&&entry.parentWorktreeId === sourceWorktreeId)) {
+               delete raw.worktreeLineageById[k]
+            }
+         }
+         for (const [k, entry] of Object.entries(raw.workspaceLineageByChildKey || {})) {
+            if (entry&&entry.parentWorktreeId === sourceWorktreeId) {
+               delete raw.workspaceLineageByChildKey[k]
+            }
+         }
+         if (raw.ui&&raw.ui.lastActiveWorktreeId === sourceWorktreeId) {
+            raw.ui.lastActiveWorktreeId = null
+         }
+      } else {
+         const removedTabIds = new Set()
+         if (Array.isArray(ws.unifiedTabs?.[sourceWorktreeId])) {
+            const keptTabs = []
+            for (const tab of ws.unifiedTabs[sourceWorktreeId]) {
+               if (removeSet.has(tab?.entityId)) {
+                  if (tab?.id) removedTabIds.add(tab.id)
+               } else {
+                  keptTabs.push(tab)
+               }
+            }
+            ws.unifiedTabs[sourceWorktreeId] = keptTabs
+         }
+         for (const sid of removeSet) {
+            removedTabIds.add(`structured-agent-session-${sid}`)
+         }
+         if (Array.isArray(ws.tabGroups?.[sourceWorktreeId])) {
+            for (const g of ws.tabGroups[sourceWorktreeId]) {
+               if (Array.isArray(g.tabOrder)) {
+                  const nextOrder = []
+                  for (const id of g.tabOrder) {
+                     if (!removedTabIds.has(id)) nextOrder.push(id)
+                  }
+                  g.tabOrder = nextOrder
+               }
+               if (g.activeTabId&&removedTabIds.has(g.activeTabId)) {
+                  g.activeTabId = g.tabOrder?.[0] ?? null
+               }
+            }
+         }
+         if (
+            ws.activeTabIdByWorktree?.[sourceWorktreeId] &&
+            removedTabIds.has(ws.activeTabIdByWorktree[sourceWorktreeId])
+         ) {
+            ws.activeTabIdByWorktree[sourceWorktreeId] =
+               ws.unifiedTabs?.[sourceWorktreeId]?.[0]?.id ?? null
+         }
+      }
+
+      if (sourceRepo) {
+         ws.terminalTopologyRevisionByRepoId ??= {}
+         ws.terminalTopologyRevisionByRepoId[sourceRepo.id] =
+            Number(ws.terminalTopologyRevisionByRepoId[sourceRepo.id] ?? 0) + 1
+      }
+
+      const currentRev = getProfileRevision(profileDb)
+      const nextRev = currentRev + 1
+      writeDomain(profileDb, "worktreeMeta", raw.worktreeMeta, nextRev, now)
+      writeDomain(profileDb, "worktreeIdentityAliases", raw.worktreeIdentityAliases, nextRev, now)
+      writeDomain(profileDb, "workspaceSession", raw.workspaceSession, nextRev, now)
+      if (readDomain(profileDb, "worktreeLineageById")) {
+         writeDomain(profileDb, "worktreeLineageById", raw.worktreeLineageById, nextRev, now)
+      }
+      if (readDomain(profileDb, "workspaceLineageByChildKey")) {
+         writeDomain(
+            profileDb,
+            "workspaceLineageByChildKey",
+            raw.workspaceLineageByChildKey,
+            nextRev,
+            now
+         )
+      }
+      writeDomain(profileDb, "ui", raw.ui, nextRev, now)
+      setProfileRevision(profileDb, nextRev)
+      verifyProfileStateDb(profileDb)
+
+      const existingTables = new Set()
+      for (const row of sessionDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
+         existingTables.add(row.name)
+      }
+      const delTables = [
+         "journal_items",
+         "journal_chat_state",
+         "agent_session_records",
+         "journal_ended_turn_counts",
+         "journal_ended_turn_rows",
+         "journal_retire_pending",
+         "journal_text_tail",
+         "journal_prompt_backfill"
+      ]
+      for (const sid of removeSet) {
+         for (const table of delTables) {
+            if (existingTables.has(table)) {
+               sessionDb.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(sid)
+            }
+         }
+      }
+
+      const summaryText =
+         spec.summary ||
+         `Move "${sourceMeta?.displayName || sourceRepo?.displayName || sourceWorktreeId}" to remote host`
+      writeFileSync(
+         join(backupDir, "manifest.json"),
+         JSON.stringify(
+            {
+               backupId,
+               createdAt: now,
+               summary: summaryText,
+               sourceWorktreeId,
+               targetWorktreeId: spec.remoteTargetWorktreeId ?? null,
+               sessionIds: [...removeSet]
+            },
+            null,
+            3
+         )
+      )
+
+      profileDb.exec("COMMIT")
+      sessionDb.exec("COMMIT")
+
+      try {
+         profileDb.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+         sessionDb.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+      } catch {
+         // ignore checkpoint errors if another reader holds a read lock
+      }
+
+      return {
+         ok: true,
+         backupId,
+         backupDir,
+         removedWorkspace: shouldRemoveWorkspace,
+         removedSessionIds: [...removeSet]
+      }
+   } catch (err) {
+      try {
+         if (profileDb.isTransaction) profileDb.exec("ROLLBACK")
+      } catch {
+         // ignore
+      }
+      try {
+         if (sessionDb.isTransaction) sessionDb.exec("ROLLBACK")
+      } catch {
+         // ignore
+      }
+      profileDb.close()
+      sessionDb.close()
+      try {
+         restoreSqliteWithSidecars(backupDir, paths.profileStateDbPath, "profile-state.db")
+         restoreSqliteWithSidecars(backupDir, paths.agentSessionDbPath, "agent-session-domain.db")
+      } catch {
+         // ignore fallback errors
+      }
+      throw err
+   } finally {
+      try {
+         if (profileDb.isOpen) profileDb.close()
+      } catch {
+         // ignore
+      }
+      try {
+         if (sessionDb.isOpen) sessionDb.close()
+      } catch {
+         // ignore
+      }
    }
 }

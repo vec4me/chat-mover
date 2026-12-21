@@ -97,6 +97,18 @@ export type SshPushResult = {
    sshTarget: string
    bundleSizeBytes: number
    restartedOrca: boolean
+   verifiedRemote?: boolean
+   verification?: {
+      verified: boolean
+      targetWorktreeId: string
+      verifiedSessions: number
+      totalVerifiedItems: number
+   }
+   localRemoved?: boolean
+   localBackupId?: string | null
+   queuedLocalRemoval?: boolean
+   localJobId?: string
+   displayName?: string
    remoteResult: ImportBundleResult
 }
 
@@ -139,5 +151,8 @@ export function pushChatOverSsh(
       targetWorktreeId?: string
       newDisplayName?: string
       importAsCopy?: boolean
+      keepSource?: boolean
+      removeSource?: boolean
+      removeLocalInline?: boolean
    }
 ): Promise<SshPushResult>

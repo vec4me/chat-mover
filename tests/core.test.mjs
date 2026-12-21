@@ -11,9 +11,11 @@ import {
    applyMovePlan,
    deleteBackup,
    pruneBackups,
+   removeLocalSource,
    restoreBackup,
    scanOrcaState,
    setProfileRevision,
+   sha256Text,
    verifyProfileStateDb,
    writeDomain
 } from "../src/sqlite.mjs"
@@ -315,6 +317,67 @@ test("moving the last chat of a project leaves source project intact with zero w
       assert.equal(alpha.chatCount, 0)
       assert.equal(beta.workspaceCount, 1)
       assert.equal(beta.chatCount, 1)
+   } finally {
+      rmSync(dir, { recursive: true, force: true })
+   }
+})
+
+test("verifyProfileStateDb accepts negative sparse ordinals and removeLocalSource cleans up safely with backup", async () => {
+   const { dir, wtA } = makeCoreEnv()
+   try {
+      const pDb = new DatabaseSync(join(dir, "profiles", "local-default", "profile-state.db"))
+      const payload1 = JSON.stringify({ [wtA]: [] })
+      const payload2 = JSON.stringify({})
+      const fullPayload = JSON.stringify({ unifiedTabs: { [wtA]: [] }, tabGroups: {} })
+      pDb.prepare(
+         "INSERT OR REPLACE INTO profile_state_documents (domain, payload, domain_version, revision, updated_at, content_hash) VALUES (?, ?, ?, ?, ?, ?)"
+      ).run("workspaceSession", fullPayload, 1, 3, 1700000002000, sha256Text(fullPayload))
+      pDb.prepare(
+         "INSERT OR REPLACE INTO profile_state_document_parts_meta (domain, domain_version, revision, updated_at, content_hash, legacy_revision) VALUES (?, ?, ?, ?, ?, ?)"
+      ).run("workspaceSession", 1, 3, 1700000002000, sha256Text(fullPayload), 3)
+      pDb.prepare("DELETE FROM profile_state_document_parts WHERE domain = ?").run("workspaceSession")
+      pDb.prepare(
+         "INSERT INTO profile_state_document_parts (domain, part_key, ordinal, payload, content_hash) VALUES (?, ?, ?, ?, ?)"
+      ).run("workspaceSession", JSON.stringify(["unifiedTabs"]), -1507307, payload1, sha256Text(payload1))
+      pDb.prepare(
+         "INSERT INTO profile_state_document_parts (domain, part_key, ordinal, payload, content_hash) VALUES (?, ?, ?, ?, ?)"
+      ).run("workspaceSession", JSON.stringify(["tabGroups"]), -786415, payload2, sha256Text(payload2))
+      setProfileRevision(pDb, 3)
+      verifyProfileStateDb(pDb)
+      pDb.close()
+
+      const jobPath = join(dir, "pending-job-rm.json")
+      writeFileSync(
+         jobPath,
+         JSON.stringify({
+            jobId: "ci-rm-source",
+            action: "remove-source",
+            orcaDataDir: dir,
+            removeSpec: {
+               sourceWorktreeId: wtA,
+               sessionIds: ["sess-core-1"],
+               summary: "Move Chat 1 -> remote",
+               remoteTargetWorktreeId: "remote-repo::/remote/path::workspace:1234"
+            }
+         })
+      )
+      const jobRes = await runJob(jobPath)
+      assert.equal(jobRes.ok, true)
+      assert.equal(jobRes.removedWorkspace, true)
+      assert.equal(scanOrcaState(dir).workspaces.length, 0)
+
+      restoreBackup(dir, jobRes.backupId)
+      const restored = scanOrcaState(dir)
+      assert.equal(restored.workspaces.length, 1)
+      assert.equal(restored.workspaces[0].sessions.length, 1)
+
+      const removedMain = removeLocalSource(dir, {
+         sourceWorktreeId: wtA,
+         sessionIds: ["sess-core-1"],
+         summary: "Direct source remove"
+      })
+      assert.equal(removedMain.ok, true)
+      assert.equal(scanOrcaState(dir).workspaces.length, 0)
    } finally {
       rmSync(dir, { recursive: true, force: true })
    }

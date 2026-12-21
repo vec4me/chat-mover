@@ -22,6 +22,7 @@ import {
    FOLDER_WORKSPACE_SEP,
    getProfileRevision,
    readDomain,
+   removeLocalSource,
    resolveOrcaPaths,
    restoreSqliteWithSidecars,
    scanOrcaState,
@@ -1187,28 +1188,132 @@ export async function pushChatOverSsh(orcaDataDir, options) {
          }
       })
 
+      const expectedSessionItems = []
+      for (const s of exported.manifest.sessions) {
+         expectedSessionItems.push({
+            sessionId: s.sessionId,
+            itemCount: s.itemCount
+         })
+      }
+      const expectSpec = JSON.stringify({
+         sessions: expectedSessionItems
+      })
+
       const remoteScript = `
 set -e
 ${REMOTE_RUN_NODE_SH}
 cat > ${remoteDir}/job.json << 'ORCA_JOB_EOF'
 ${jobSpec}
 ORCA_JOB_EOF
+cat > ${remoteDir}/expect.json << 'ORCA_EXPECT_EOF'
+${expectSpec}
+ORCA_EXPECT_EOF
 cd ${remoteDir}
 cat > _push.mjs << 'ORCA_PUSH_EOF'
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { readDomain, resolveOrcaPaths, verifyProfileStateDb } from "./sqlite.mjs";
 import { runJob } from "./runner.mjs";
+
 const result = await runJob("./job.json");
-console.log(JSON.stringify({ ok: true, result }));
+if (!result?.ok || !result?.targetWorktreeId) {
+   throw new Error("Remote import did not report a valid targetWorktreeId.");
+}
+
+const expect = JSON.parse(readFileSync("./expect.json", "utf8"));
+const expectedSessions = Array.isArray(expect.sessions) ? expect.sessions : [];
+const importedIds = Array.isArray(result.importedSessionIds) ? result.importedSessionIds : [];
+if (importedIds.length !== expectedSessions.length) {
+   throw new Error(
+      "Remote verification failed: expected " + expectedSessions.length + " imported session(s), got " + importedIds.length
+   );
+}
+
+const paths = resolveOrcaPaths();
+const pDb = new DatabaseSync(paths.profileStateDbPath, { readOnly: true });
+const sDb = new DatabaseSync(paths.agentSessionDbPath, { readOnly: true });
+let totalVerifiedItems = 0;
+try {
+   verifyProfileStateDb(pDb);
+   const worktreeMeta = readDomain(pDb, "worktreeMeta")?.value ?? {};
+   if (!(result.targetWorktreeId in worktreeMeta)) {
+      throw new Error("Remote verification failed: target workspace missing from worktreeMeta: " + result.targetWorktreeId);
+   }
+   for (let i = 0; i < expectedSessions.length; i++) {
+      const sid = importedIds[i];
+      const expectedItems = Number(expectedSessions[i].itemCount ?? 0);
+      const rec = sDb
+         .prepare("SELECT json_extract(record_json, '$.location.workspaceId') AS wid FROM agent_session_records WHERE session_id = ?")
+         .get(sid);
+      if (rec?.wid !== result.targetWorktreeId) {
+         throw new Error("Remote verification failed: agent_session_records workspace mismatch for " + sid);
+      }
+      const chatRow = sDb
+         .prepare("SELECT workspace_id FROM journal_chat_state WHERE session_id = ?")
+         .get(sid);
+      if (chatRow && chatRow.workspace_id !== result.targetWorktreeId) {
+         throw new Error("Remote verification failed: journal_chat_state workspace mismatch for " + sid);
+      }
+      const cntRow = sDb
+         .prepare("SELECT COUNT(*) AS cnt FROM journal_items WHERE hidden = 0 AND session_id = ?")
+         .get(sid);
+      const actualItems = Number(cntRow?.cnt ?? 0);
+      if (actualItems < expectedItems) {
+         throw new Error("Remote verification failed: journal_items count " + actualItems + " < expected " + expectedItems + " for " + sid);
+      }
+      totalVerifiedItems += actualItems;
+   }
+} finally {
+   pDb.close();
+   sDb.close();
+}
+
+console.log(JSON.stringify({
+   ok: true,
+   result,
+   verification: {
+      verified: true,
+      targetWorktreeId: result.targetWorktreeId,
+      verifiedSessions: importedIds.length,
+      totalVerifiedItems
+   }
+}));
 ORCA_PUSH_EOF
 run_node_file _push.mjs
 `
       const out = await runSshStream(sshTarget, "sh -s", remoteScript, 180000)
       const parsed = JSON.parse(out.trim().split("\n").pop())
+      if (!parsed?.ok || !parsed?.verification?.verified) {
+         throw new Error("Remote verification did not complete; local source chat was preserved untouched.")
+      }
+
+      const keepSource = Boolean(options.keepSource) || options.removeSource === false
+      let localRemoved = false
+      let localBackupId = null
+      if (!keepSource && options.removeLocalInline !== false) {
+         const paths = resolveOrcaPaths(orcaDataDir)
+         if (!detectRunningOrca(paths).running) {
+            const removed = removeLocalSource(orcaDataDir, {
+               sourceWorktreeId: options.sourceWorktreeId,
+               sessionIds: options.sessionIds,
+               summary: `Move "${exported.manifest.workspace.displayName}" -> ${sshTarget}`,
+               remoteTargetWorktreeId: parsed.result?.targetWorktreeId ?? null
+            })
+            localRemoved = true
+            localBackupId = removed.backupId
+         }
+      }
 
       return {
          ok: true,
          sshTarget,
          bundleSizeBytes: exported.sizeBytes,
          restartedOrca: Boolean(parsed.result?.restartedOrca),
+         verifiedRemote: true,
+         verification: parsed.verification,
+         localRemoved,
+         localBackupId,
+         displayName: exported.manifest.workspace.displayName,
          remoteResult: parsed.result
       }
    } finally {

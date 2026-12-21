@@ -14,6 +14,7 @@ import {
    applyMovePlan,
    detectRunningOrca,
    isProcessAlive,
+   removeLocalSource,
    resolveOrcaPaths,
    restoreBackup
 } from "./sqlite.mjs"
@@ -240,6 +241,10 @@ export async function runJob(jobPath) {
          })
       } else if (job.action === "batch-move") {
          result = applyBatchMovePlan(job.orcaDataDir, job.requests, {
+            allowWhileRunning: job.skipProcessControl === true
+         })
+      } else if (job.action === "remove-source") {
+         result = removeLocalSource(job.orcaDataDir, job.removeSpec, {
             allowWhileRunning: job.skipProcessControl === true
          })
       } else {

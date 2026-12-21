@@ -10,6 +10,7 @@ import {
    previewBatchMove,
    previewMove,
    pruneBackups,
+   removeLocalSource,
    resolveOrcaPaths,
    restoreBackup,
    scanOrcaState
@@ -272,7 +273,7 @@ export function getMcpTools() {
       {
          name: "push_chat_ssh",
          description:
-            "Export a local chat workspace or sessions, transfer them over SSH, and import them into a project on another computer.",
+            "Move a local chat workspace or sessions over SSH to another computer. Verifies the remote SQLite import (workspace, sessions, and journal items) before removing the local source chat cleanly (creates a local backup first). Set keepSource=true to keep a duplicate locally.",
          inputSchema: {
             type: "object",
             additionalProperties: false,
@@ -284,7 +285,11 @@ export function getMcpTools() {
                sessionIds: { type: "array", items: { type: "string" } },
                targetWorktreeId: { type: "string" },
                newDisplayName: { type: "string" },
-               importAsCopy: { type: "boolean" }
+               importAsCopy: { type: "boolean" },
+               keepSource: {
+                  type: "boolean",
+                  description: "Keep the local source chat after remote verification (default: false, moves the chat)."
+               }
             }
          }
       }
@@ -419,7 +424,7 @@ function handleMoveTool(dataDir, args, options) {
 
    if (scan.orcaRunning) {
       assertMutableWhenRunning(scan)
-      const action = isBatch ? "batchMove" : "move"
+      const action = isBatch ? "batch-move" : "move"
       const payload = isBatch ? { requests } : { request: requests[0] }
       const queued = enqueueDetachedRunnerJob(dataDir, action, payload, options)
       return {
@@ -463,7 +468,7 @@ function handleBackupTool(dataDir, args, options) {
          assertMutableWhenRunning(scan)
          const queued = enqueueDetachedRunnerJob(
             dataDir,
-            "restoreBackup",
+            "restore",
             { backupId: args.backupId },
             options
          )
@@ -497,7 +502,20 @@ function handleImportTool(dataDir, args, options) {
    }
    if (scan.orcaRunning) {
       assertMutableWhenRunning(scan)
-      const queued = enqueueDetachedRunnerJob(dataDir, "importBundle", importOptions, options)
+      const queued = enqueueDetachedRunnerJob(
+         dataDir,
+         "import-bundle",
+         {
+            bundlePath: args.bundlePath,
+            importOptions: {
+               targetRepoId: importOptions.targetRepoId,
+               targetWorktreeId: importOptions.targetWorktreeId,
+               newDisplayName: importOptions.newDisplayName,
+               importAsCopy: importOptions.importAsCopy
+            }
+         },
+         options
+      )
       return {
          ok: true,
          queued: true,
@@ -562,15 +580,51 @@ export async function executeMcpToolCall(name, rawArgs, options = {}) {
       if (!args.sshTarget || !args.sourceWorktreeId || !args.targetRepoId) {
          throw new Error("sshTarget, sourceWorktreeId, and targetRepoId are required.")
       }
-      return await pushChatOverSsh(dataDir, {
+      const pushed = await pushChatOverSsh(dataDir, {
          sshTarget: args.sshTarget,
          sourceWorktreeId: args.sourceWorktreeId,
          targetRepoId: args.targetRepoId,
          sessionIds: Array.isArray(args.sessionIds) ? args.sessionIds : undefined,
          targetWorktreeId: args.targetWorktreeId || undefined,
          newDisplayName: args.newDisplayName || undefined,
-         importAsCopy: Boolean(args.importAsCopy)
+         importAsCopy: Boolean(args.importAsCopy),
+         removeLocalInline: false
       })
+      if (args.keepSource === true) {
+         return {
+            ...pushed,
+            localRemoved: false,
+            queuedLocalRemoval: false
+         }
+      }
+      const scan = scanOrcaState(dataDir)
+      const removeSpec = {
+         sourceWorktreeId: args.sourceWorktreeId,
+         sessionIds: Array.isArray(args.sessionIds) ? args.sessionIds : undefined,
+         summary: `Move "${pushed.displayName || args.sourceWorktreeId}" -> ${args.sshTarget}`,
+         remoteTargetWorktreeId: pushed.remoteResult.targetWorktreeId
+      }
+      if (!scan.orcaRunning) {
+         const removed = removeLocalSource(dataDir, removeSpec)
+         return {
+            ...pushed,
+            localRemoved: true,
+            localBackupId: removed.backupId,
+            queuedLocalRemoval: false
+         }
+      }
+      assertMutableWhenRunning(scan)
+      const queued = enqueueDetachedRunnerJob(dataDir, "remove-source", { removeSpec }, options)
+      return {
+         ...pushed,
+         localRemoved: false,
+         queuedLocalRemoval: true,
+         willRestartOrca: options?.restartOrca !== false,
+         localJobId: queued.jobId,
+         jobPath: queued.jobPath,
+         message:
+            "Verified remote import in SQLite; queued detached job to back up, remove local source, and restart Orca."
+      }
    }
    throw Object.assign(new Error(`Unknown tool: ${String(name)}`), { rpcCode: -32602 })
 }

@@ -94,6 +94,7 @@ const sshUserAtom = atom<string>("sshUser", "", { persist: "plugin" })
 const remoteScanAtom = atom<RemoteScanResult | null>(null)
 const remoteTargetRepoIdAtom = atom<string>("")
 const sshImportAsCopyAtom = atom<boolean>(false)
+const sshKeepSourceAtom = atom<boolean>(false)
 const confirmSshPushAtom = atom<boolean>(false)
 
 function formatSshTarget(target: string, user: string): string {
@@ -531,7 +532,11 @@ async function executeSshPush(): Promise<void> {
    const remote = read(remoteScanAtom)
    const targetRepoId = read(remoteTargetRepoIdAtom)
    if (!ws||!remote||!targetRepoId) return
-   set(busyActionAtom, `Sending "${ws.displayName}" to ${remote.hostname}...`)
+   const keepSource = read(sshKeepSourceAtom)
+   set(
+      busyActionAtom,
+      `${keepSource ? "Copying" : "Moving"} "${ws.displayName}" to ${remote.hostname}...`
+   )
    set(errorAtom, null)
    set(noticeMessageAtom, null)
    try {
@@ -539,14 +544,22 @@ async function executeSshPush(): Promise<void> {
          sshTarget: remote.sshTarget,
          sourceWorktreeId: ws.worktreeId,
          targetRepoId,
-         importAsCopy: read(sshImportAsCopyAtom)
+         importAsCopy: read(sshImportAsCopyAtom),
+         keepSource
       })
       set(confirmSshPushAtom, false)
       const restartedNote = res.restartedOrca ? " (remote Orca restarted cleanly)" : ""
+      const verifiedNote = res.verifiedRemote ? " Remote SQLite verified." : ""
+      const localNote = res.queuedLocalRemoval
+         ? " Restarting local Orca cleanly to remove source chat."
+         : res.localRemoved
+            ? ` Removed local source (backup ${res.localBackupId}).`
+            : ""
       set(
          noticeMessageAtom,
-         `Transferred "${res.remoteResult.displayName}" (${formatBytes(res.bundleSizeBytes)}) to ${remote.hostname} -> "${res.remoteResult.targetRepoName}"${restartedNote}.`
+         `${keepSource ? "Copied" : "Moved"} "${res.remoteResult.displayName}" (${formatBytes(res.bundleSizeBytes)}) to ${remote.hostname} -> "${res.remoteResult.targetRepoName}"${restartedNote}.${verifiedNote}${localNote}`
       )
+      await refreshState()
    } catch (err) {
       set(errorAtom, err instanceof Error ? err.message : String(err))
    } finally {
@@ -626,6 +639,7 @@ export default function Panel() {
    const remoteScan = read(remoteScanAtom)
    const remoteTargetRepoId = read(remoteTargetRepoIdAtom)
    const sshImportAsCopy = read(sshImportAsCopyAtom)
+   const sshKeepSource = read(sshKeepSourceAtom)
    const confirmSshPush = read(confirmSshPushAtom)
 
    const targetWorkspaces = scan ? scan.workspaces.filter((w) => w.repoId === targetRepoId) : []
@@ -1240,6 +1254,11 @@ export default function Panel() {
                                           />
                                        </Field>
                                        <Switch
+                                          label="Keep copy on this computer (do not remove local source)"
+                                          checked={sshKeepSource}
+                                          onChange={(v) => set(sshKeepSourceAtom, v)}
+                                       />
+                                       <Switch
                                           label="Import as new copy (assign fresh session ID)"
                                           checked={sshImportAsCopy}
                                           onChange={(v) => set(sshImportAsCopyAtom, v)}
@@ -1254,19 +1273,21 @@ export default function Panel() {
                                              }
                                              onPress={() => set(confirmSshPushAtom, true)}
                                           >
-                                             Send Chat to {remoteScan.hostname}
+                                             {sshKeepSource
+                                                ? `Copy Chat to ${remoteScan.hostname}`
+                                                : `Move Chat to ${remoteScan.hostname}`}
                                           </Button>
                                        ) : (
                                           <Callout
                                              tone="warning"
-                                             title="Confirm SSH transfer"
+                                             title={sshKeepSource ? "Confirm SSH copy" : "Confirm SSH move"}
                                              icon="warning"
                                           >
                                              <Stack gap="xs">
                                                 <Text size="xs">
                                                    {remoteScan.orcaRunning
-                                                      ? `Remote Orca on ${remoteScan.hostname} is running: this will stop remote Orca cleanly, back up its databases, import the chat, and reopen Orca.`
-                                                      : `This will upload the bundle to ${remoteScan.hostname}, save a backup, and import it right away.`}
+                                                      ? `Remote Orca on ${remoteScan.hostname} is running: this will stop remote Orca cleanly, back up its databases, import and verify the chat, then ${sshKeepSource ? "leave the local source intact." : "back up and remove the local source (restarting local Orca if running)."}`
+                                                      : `This will upload the bundle to ${remoteScan.hostname}, import and verify it in remote SQLite, then ${sshKeepSource ? "leave the local source intact." : "back up and remove the local source."}`}
                                                 </Text>
                                                 <Row gap="xs">
                                                    <Button
@@ -1275,7 +1296,11 @@ export default function Panel() {
                                                       disabled={Boolean(busy)}
                                                       onPress={executeSshPush}
                                                    >
-                                                      {busy ? busy : "Confirm Send"}
+                                                      {busy
+                                                         ? busy
+                                                         : sshKeepSource
+                                                            ? "Confirm Copy"
+                                                            : "Confirm Move"}
                                                    </Button>
                                                    <Button
                                                       variant="ghost"

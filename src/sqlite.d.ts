@@ -187,3 +187,19 @@ export function pruneBackups(
    orcaDataDir: string | undefined,
    keepCount?: number
 ): { ok: true; deletedIds: string[]; deletedCount: number; remainingCount: number }
+export function removeLocalSource(
+   orcaDataDir: string | undefined,
+   spec: {
+      sourceWorktreeId: string
+      sessionIds?: string[]
+      summary?: string
+      remoteTargetWorktreeId?: string | null
+   },
+   options?: { allowWhileRunning?: boolean }
+): {
+   ok: true
+   backupId: string
+   backupDir: string
+   removedWorkspace: boolean
+   removedSessionIds: string[]
+}
